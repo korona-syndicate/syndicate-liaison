@@ -1,0 +1,909 @@
+// The daemon end to end (stage 2b, MASTER-LIAISON.md 9-11): a fake site, a fake region
+// sender, the real daemon, and the plaintext at the output socket.
+// The sender derives its DATA key from the master with wire::key_bytes, exactly as
+// korona-quasar (stage 3) will, and the site hands the Liaison the same key base64, exactly
+// as korona_liaison_keys does. tests/php_key.rs proves that key is the site's own key.
+
+#[allow(unused_imports)]
+use korona_liaison::client::{now, Client};
+use korona_liaison::daemon::{self, Config, Outputs};
+// egress_lab.rs includes this file whole, and the report imports belong to the
+// daemon tests only.
+#[allow(unused_imports)]
+use korona_liaison::egress::{Source, Window};
+#[allow(unused_imports)]
+use korona_liaison::http;
+#[allow(unused_imports)]
+use korona_liaison::report::{self, Chain, Entry, Rows, Spec};
+use korona_liaison::sign::{signing_string, unhex, verify, Machine};
+use korona_liaison::state::{self, MachineState};
+use korona_liaison::wire::{self, Header};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+// RFC 8032 TEST 1 seed, the same one tests/php_cross.rs:10 pins.
+const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+// The master secret the site holds for this machine. 64 hex chars, as korona_liaison_master
+// stores it (wp-mu/korona-liaison.php).
+const MASTER: &str = "ab";
+const SEAT: u64 = 7;
+const MACHINE_ID: i64 = 42;
+const BOOT: [u8; 3] = [1, 2, 3];
+// The sender's cookie secret. The Liaison only ever stores the cookie the COOKIE message
+// carries (11), so the test needs it to build that message.
+const SECRET: [u8; 32] = [7u8; 32];
+
+fn b64(bytes: &[u8]) -> String {
+	use base64::Engine;
+	base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn machine() -> Machine {
+	Machine::from_seed(unhex(SEED).as_slice().try_into().unwrap())
+}
+
+fn master() -> String {
+	MASTER.repeat(32)
+}
+
+fn dir(tag: &str) -> PathBuf {
+	let exe = std::env::current_exe().unwrap();
+	let root = exe.parent().unwrap().parent().unwrap().join("test-tmp").join(tag);
+	let _ = fs::remove_dir_all(&root);
+	fs::create_dir_all(&root).unwrap();
+	root
+}
+
+// What the site knows about this lease.
+#[derive(Default)]
+struct Site {
+	sender: Mutex<String>,
+	period: AtomicU64,
+	ends: AtomicI64,
+	offer_next: AtomicBool,
+	// The site offers the next period's keys only in the last this-many seconds of a period
+	// (R6, KORONA_LIAISON_NEXT_KEY_WINDOW, 60 s). 0 turns the window rule off.
+	next_window: AtomicI64,
+	key_calls: AtomicU64,
+    // The report chain as the site holds it (R5): the hash of the last entry
+    // stored for this
+    // machine and region. An entry already stored is refused as a replay, which
+    // is how the
+	// daemon reconciles an entry a keys request carried (R6).
+	chain: Mutex<Vec<String>>,
+	report_calls: AtomicU64,
+	// Entries the site stored through a keys request instead of the report
+	// route.
+	report_in_keys: AtomicU64,
+	// The entries the site stored, in order, as it received them. The egress lab runs the
+	// site's own verdict rule over these (korona_liaison_window_verdict).
+	entries: Mutex<Vec<Value>>,
+}
+
+fn fake_site(site: Arc<Site>) -> (String, JoinHandle<()>) {
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let handle = thread::spawn(move || {
+		for stream in listener.incoming() {
+			match stream {
+				Ok(mut stream) => serve(&mut stream, &site),
+				Err(_) => break,
+			}
+		}
+	});
+	(url, handle)
+}
+
+fn serve(stream: &mut TcpStream, site: &Site) {
+	let mut head = Vec::new();
+	let mut byte = [0u8; 1];
+	while !head.ends_with(b"\r\n\r\n") {
+		if stream.read(&mut byte).unwrap_or(0) == 0 {
+			return;
+		}
+		head.push(byte[0]);
+	}
+	let head = String::from_utf8_lossy(&head).into_owned();
+	let lines: Vec<&str> = head.lines().collect();
+	let headers: Vec<(String, String)> = lines[1..].iter().filter_map(|l| l.split_once(':'))
+		.map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string())).collect();
+	let mut body = vec![0u8; header(&headers, "content-length").parse::<usize>().unwrap_or(0)];
+	if !body.is_empty() {
+		stream.read_exact(&mut body).unwrap();
+	}
+	let mut request = lines[0].split_whitespace();
+	let (method, path) = (request.next().unwrap_or(""), request.next().unwrap_or(""));
+	let body = String::from_utf8_lossy(&body).into_owned();
+	let (status, answer) = route(method, path, &headers, &body, site);
+	let text = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+		Content-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+	let _ = stream.write_all(text.as_bytes());
+	let _ = stream.flush();
+}
+
+fn header(headers: &[(String, String)], name: &str) -> String {
+	headers.iter().filter_map(|(k, v)| (k == name).then_some(v.clone())).next()
+		.unwrap_or_default()
+}
+
+// The site refuses a request it cannot verify, so the daemon's signing is proved too.
+fn signed(method: &str, path: &str, body: &str, headers: &[(String, String)]) -> bool {
+	let ts = header(headers, "x-liaison-ts").parse::<i64>().unwrap_or(0);
+	let nonce = header(headers, "x-liaison-nonce");
+	if ts == 0 || (now() - ts).abs() > 60 || nonce.len() < 32
+		|| !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+		return false;
+	}
+	verify(&header(headers, "x-liaison-sig"),
+		signing_string(method, path, body, ts, &nonce).as_bytes(), &machine().pubkey_b64())
+}
+
+fn keys_for(period: u32) -> Value {
+	json!({"leader": b64(&wire::key_bytes(&master(), SEAT, "leader", period)),
+		"complete": b64(&wire::key_bytes(&master(), SEAT, "complete", period))})
+}
+
+// The site's intake check (korona-liaison.php:261, korona_liaison_chain_ok):
+// the entry must
+// hash to what it claims and link to the last hash stored. A replay is refused
+// with the
+// "already recorded" answer the report thread reconciles; a broken link is
+// refused too.
+fn intake(site: &Site, entry: &Value) -> (u16, String) {
+	let deny = |status: u16, error: &str| (status, json!({"ok": false, "error": error}).to_string());
+	let Some(e) = Entry::load(entry) else {
+		return deny(400, "bad entry");
+	};
+	let mut chain = site.chain.lock().unwrap();
+	if chain.contains(&e.hash) {
+		return deny(409, "already recorded");
+	}
+	if e.prev != chain.last().map(String::as_str).unwrap_or("") {
+		return deny(409, "chain broken");
+	}
+	chain.push(e.hash.clone());
+	site.entries.lock().unwrap().push(entry.clone());
+	(200, json!({"ok": true, "verdict": "green", "seq": e.seq}).to_string())
+}
+
+fn route(method: &str, url: &str, headers: &[(String, String)], body: &str,
+	site: &Site) -> (u16, String) {
+	// The client asks for /?rest_route=/korona/v1/liaison/<name> and signs only the route.
+	let Some((_, rest)) = url.split_once("rest_route=") else {
+		return (404, json!({"ok": false, "error": "no rest_route"}).to_string());
+	};
+	let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
+	if !signed(method, path, body, headers) {
+		return (401, json!({"ok": false, "error": "bad signature"}).to_string());
+	}
+	match path {
+		"/korona/v1/liaison/me" => (200, json!({"ok": true, "machine": {"id": MACHINE_ID},
+			"leases": [{"id": SEAT, "region": "ams", "mode": "paid", "feeds": "both",
+				"sender": site.sender.lock().unwrap().clone()}]}).to_string()),
+		"/korona/v1/liaison/keys" => {
+			site.key_calls.fetch_add(1, Ordering::Relaxed);
+            // R6: a keys request may carry the latest signed check, and the
+            // site takes it in
+			// the same call.
+			let body: Value = serde_json::from_str(body).unwrap_or(json!({}));
+			if let Some(entry) = body.get("report") {
+				site.report_in_keys.fetch_add(1, Ordering::Relaxed);
+				intake(site, entry);
+			}
+			let period = site.period.load(Ordering::Relaxed) as u32;
+			let mut answer = json!({"ok": true, "seat": SEAT, "period": period,
+				"period_ends": site.ends.load(Ordering::Relaxed), "keys": keys_for(period)});
+			let window = site.next_window.load(Ordering::Relaxed);
+			let ends = site.ends.load(Ordering::Relaxed);
+			if site.offer_next.load(Ordering::Relaxed) && (window == 0 || now() >= ends - window) {
+				answer["next_period"] = json!(period + 1);
+				answer["next_keys"] = json!(keys_for(period + 1));
+			}
+			(200, answer.to_string())
+		}
+		"/korona/v1/liaison/report" => {
+			site.report_calls.fetch_add(1, Ordering::Relaxed);
+			let body: Value = serde_json::from_str(body).unwrap_or(json!({}));
+            // The report route takes {region, mode, entry}
+            // (korona-liaison.php:957).
+			match body.get("entry") {
+				Some(entry) => intake(site, entry),
+				None => (400, json!({"ok": false, "error": "no entry"}).to_string()),
+			}
+		}
+		other => (404, json!({"ok": false, "error": other}).to_string()),
+	}
+}
+
+// The region sender: it answers a HELLO with a COOKIE and an ACK, answers a KEEPALIVE with
+// an ACK, and checks the KEEPALIVE signature against the machine's own public key.
+struct Sender {
+	sock: UdpSocket,
+	addr: SocketAddr,
+	peer: Arc<Mutex<Option<SocketAddr>>>,
+	hellos: Arc<AtomicU64>,
+	cookies: Arc<AtomicU64>,
+	keepalives: Arc<AtomicU64>,
+	bad_sig: Arc<AtomicU64>,
+	quiet: Arc<AtomicBool>,
+	stop: Arc<AtomicBool>,
+}
+
+fn counter() -> Arc<AtomicU64> {
+	Arc::new(AtomicU64::new(0))
+}
+
+fn fake_sender() -> Sender {
+	let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+	sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+	let addr = sock.local_addr().unwrap();
+	let (peer, hellos, cookies, keepalives, bad_sig, quiet, stop) =
+		(Arc::new(Mutex::new(None)), counter(), counter(), counter(), counter(),
+			Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+	let talker = (sock.try_clone().unwrap(), peer.clone(), hellos.clone(), cookies.clone(),
+		keepalives.clone(), bad_sig.clone(), quiet.clone(), stop.clone());
+	thread::spawn(move || listen(talker.0, talker.1, talker.2, talker.3, talker.4, talker.5,
+		talker.6, talker.7));
+	Sender { sock, addr, peer, hellos, cookies, keepalives, bad_sig, quiet, stop }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn listen(sock: UdpSocket, peer: Arc<Mutex<Option<SocketAddr>>>, hellos: Arc<AtomicU64>,
+	cookies: Arc<AtomicU64>, keepalives: Arc<AtomicU64>, bad_sig: Arc<AtomicU64>,
+	quiet: Arc<AtomicBool>, stop: Arc<AtomicBool>) {
+	let pubkey = machine().pubkey_b64();
+	while !stop.load(Ordering::Relaxed) {
+		let mut buf = [0u8; wire::KEEPALIVE_LEN];
+		let Ok((len, from)) = sock.recv_from(&mut buf) else { continue };
+		if len == wire::HELLO_LEN && buf[..4] == *b"KLH1" {
+			hellos.fetch_add(1, Ordering::Relaxed);
+			*peer.lock().unwrap() = Some(from);
+			let bucket = wire::bucket(now() as u64);
+			let mut packet = [0u8; wire::COOKIE_LEN];
+			packet[..4].copy_from_slice(b"KLC1");
+			packet[4..20].copy_from_slice(&wire::cookie_for(&SECRET, &from.ip(), from.port(),
+				bucket));
+			packet[20..].copy_from_slice(&bucket.to_le_bytes());
+			let _ = sock.send_to(&packet, from);
+			cookies.fetch_add(1, Ordering::Relaxed);
+			send_ack(&sock, from, &buf);
+		} else if len == wire::KEEPALIVE_LEN && buf[..4] == *b"KLK1" {
+			keepalives.fetch_add(1, Ordering::Relaxed);
+			if !verify(&b64(&buf[wire::KEEPALIVE_SIGNED..]), &buf[..wire::KEEPALIVE_SIGNED],
+				&pubkey) {
+				bad_sig.fetch_add(1, Ordering::Relaxed);
+			}
+			if !quiet.load(Ordering::Relaxed) {
+				send_ack(&sock, from, &buf);
+			}
+		}
+	}
+}
+
+// The ACK echoes the lease and the ts of what it answers (11).
+fn send_ack(sock: &UdpSocket, to: SocketAddr, from: &[u8]) {
+	let mut ack = [0u8; wire::ACK_LEN];
+	ack[..4].copy_from_slice(b"KLA1");
+	ack[4..12].copy_from_slice(&from[4..12]);
+	ack[12..20].copy_from_slice(&from[12..20]);
+	let _ = sock.send_to(&ack, to);
+}
+
+fn output() -> (UdpSocket, SocketAddr) {
+	let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+	let addr = sock.local_addr().unwrap();
+	(sock, addr)
+}
+
+struct Rig {
+	site: Arc<Site>,
+	sender: Sender,
+	leader: UdpSocket,
+	complete: UdpSocket,
+	cfg: Config,
+	_site: JoinHandle<()>,
+	daemon: Option<JoinHandle<()>>,
+}
+
+impl Rig {
+	fn new(tag: &str) -> Self {
+		let dir = dir(tag);
+		let sender = fake_sender();
+		let site = Arc::new(Site::default());
+		*site.sender.lock().unwrap() = sender.addr.to_string();
+		site.period.store(1, Ordering::Relaxed);
+		site.ends.store(now() + 300, Ordering::Relaxed);
+		let (url, site_thread) = fake_site(site.clone());
+		let key = machine();
+		state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
+			pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
+		let (leader, leader_addr) = output();
+		let (complete, complete_addr) = output();
+		let mut cfg = Config::new(&url, &dir);
+		cfg.outputs.insert("ams".into(), Outputs { leader: Some(leader_addr),
+			complete: Some(complete_addr) });
+		// A real box refuses a loopback sender; this test's sender is on loopback.
+		cfg.allow_loopback_sender = true;
+		cfg.keepalive = Duration::from_millis(200);
+		cfg.ack_stop = Duration::from_secs(2);
+		cfg.status_every = Duration::from_millis(200);
+		Self { site, sender, leader, complete, cfg, _site: site_thread, daemon: None }
+	}
+
+	fn run(&mut self) {
+		let cfg = self.cfg.clone();
+		self.daemon = Some(thread::spawn(move || {
+			if let Err(err) = daemon::run(&cfg) {
+				eprintln!("daemon: {err}");
+			}
+		}));
+	}
+
+	fn stop(&mut self) {
+		self.cfg.stop.store(true, Ordering::Relaxed);
+		self.sender.stop.store(true, Ordering::Relaxed);
+		if let Some(handle) = self.daemon.take() {
+			let _ = handle.join();
+		}
+	}
+
+	// The daemon must hold this period's keys and have an open path before it can open a
+	// DATA packet, and the status file is only a snapshot, so wait for both.
+	fn handshake(&self) {
+		assert!(self.wait_for(|| self.sender.keepalives.load(Ordering::Relaxed) >= 1, 8),
+			"the path never opened");
+		assert!(self.wait_for(|| self.site.key_calls.load(Ordering::Relaxed) >= 1, 8),
+			"no key fetch");
+		assert!(self.wait_for(|| self.lane()["key_period"].as_u64() == Some(1), 8),
+			"the daemon has no keys yet");
+	}
+
+	// The status file is a snapshot written every status_every, so poll it, never read once.
+	fn lane_is(&self, path: &str, want: u64) -> bool {
+		self.wait_for(|| {
+			let mut value = self.lane();
+			for part in path.split('.') {
+				value = value[part].clone();
+			}
+			value.as_u64().unwrap_or(0) >= want
+		}, 8)
+	}
+
+	fn wait_for(&self, what: impl Fn() -> bool, secs: u64) -> bool {
+		let until = Instant::now() + Duration::from_secs(secs);
+		while Instant::now() < until {
+			if what() {
+				return true;
+			}
+			thread::sleep(Duration::from_millis(25));
+		}
+		false
+	}
+
+	// The sender learns the Liaison's address from the HELLO it answers.
+	fn peer(&self) -> SocketAddr {
+		assert!(self.wait_for(|| self.sender.peer.lock().unwrap().is_some(), 8),
+			"the sender never saw a HELLO");
+		self.sender.peer.lock().unwrap().unwrap()
+	}
+
+	fn send_data(&self, period: u32, feed: &str, seq: u64, shred: &[u8]) {
+		self.send_data_with(&master(), period, feed, seq, shred);
+	}
+
+	fn send_data_with(&self, master: &str, period: u32, feed: &str, seq: u64, shred: &[u8]) {
+		let peer = self.peer();
+		let key = wire::key_of(&wire::key_bytes(master, SEAT, feed, period));
+		let head = Header { period, feed: if feed == "leader" { wire::LEADER } else { wire::COMPLETE },
+			boot_salt: BOOT, seq };
+		let mut packet = Vec::new();
+		let len = wire::seal(&key, &head, shred, &mut packet).expect("seal");
+		self.sender.sock.send_to(&packet[..len], peer).expect("send");
+	}
+
+	fn read(&self, sock: &UdpSocket, timeout: Duration) -> Option<Vec<u8>> {
+		sock.set_read_timeout(Some(timeout)).unwrap();
+		let mut buf = vec![0u8; 2000];
+		match sock.recv(&mut buf) {
+			Ok(n) => {
+				buf.truncate(n);
+				Some(buf)
+			}
+			Err(_) => None,
+		}
+	}
+
+	fn got(&self, sock: &UdpSocket) -> Option<Vec<u8>> {
+		self.read(sock, Duration::from_secs(5))
+	}
+
+	fn nothing(&self, sock: &UdpSocket) -> bool {
+		self.read(sock, Duration::from_millis(400)).is_none()
+	}
+
+	fn status(&self) -> Value {
+		let path = self.cfg.status_file.clone();
+		for _ in 0..120 {
+			if let Ok(text) = fs::read_to_string(&path) {
+				if let Ok(value) = serde_json::from_str(&text) {
+					return value;
+				}
+			}
+			thread::sleep(Duration::from_millis(50));
+		}
+		panic!("no status file at {}", path.display());
+	}
+
+	fn lane(&self) -> Value {
+		let status = self.status();
+		assert_eq!(status["lanes"].as_array().unwrap().len(), 1, "{status}");
+		status["lanes"][0].clone()
+	}
+}
+
+fn shred(n: usize) -> Vec<u8> {
+	(0..n).map(|i| (i % 251) as u8).collect()
+}
+
+#[test]
+fn the_path_opens_with_hello_cookie_keepalive_and_ack() {
+	let mut rig = Rig::new("open");
+	rig.run();
+	assert!(rig.wait_for(|| rig.sender.hellos.load(Ordering::Relaxed) >= 1, 8), "no HELLO");
+	assert!(rig.wait_for(|| rig.sender.cookies.load(Ordering::Relaxed) >= 1, 8), "no COOKIE");
+	assert!(rig.wait_for(|| rig.sender.keepalives.load(Ordering::Relaxed) >= 2, 8),
+		"no KEEPALIVE");
+	assert_eq!(rig.sender.bad_sig.load(Ordering::Relaxed), 0,
+		"the KEEPALIVE signature must verify over the first 44 bytes");
+	let lane = rig.lane();
+	assert_eq!(lane["region"], "ams");
+	assert_eq!(lane["lease"], SEAT);
+	assert_eq!(lane["sender"], rig.sender.addr.to_string());
+	assert!(rig.lane_is("hellos", 1));
+	assert!(rig.lane_is("keepalives", 2));
+	assert!(rig.lane_is("acks", 2));
+	let lane = rig.lane();
+	assert!(lane["last_ack_rtt_ms"].as_i64().unwrap() >= 0);
+	assert_eq!(lane["keys_error"], "");
+	rig.stop();
+}
+
+#[test]
+fn data_is_decrypted_and_written_to_the_local_output() {
+	let mut rig = Rig::new("data");
+	rig.run();
+	rig.handshake();
+	rig.send_data(1, "leader", 1, &shred(1232));
+	rig.send_data(1, "complete", 1, &shred(900));
+	assert_eq!(rig.got(&rig.leader).unwrap(), shred(1232));
+	assert_eq!(rig.got(&rig.complete).unwrap(), shred(900));
+	assert!(rig.lane_is("packets_out.leader", 1));
+	assert!(rig.lane_is("packets_out.complete", 1));
+	let lane = rig.lane();
+	assert_eq!(lane["packets_out"]["leader"], 1);
+	assert_eq!(lane["packets_out"]["complete"], 1);
+	assert_eq!(lane["dropped"]["bad_tag"], 0);
+	assert_eq!(lane["dropped"]["short"], 0);
+	assert_eq!(lane["dropped"]["unknown_period"], 0);
+	rig.stop();
+}
+
+#[test]
+fn a_packet_from_another_master_is_dropped_as_bad_tag() {
+	let mut rig = Rig::new("badtag");
+	rig.run();
+	rig.handshake();
+	rig.send_data_with(&"cd".repeat(32), 1, "leader", 1, &shred(100));
+	assert!(rig.nothing(&rig.leader), "a packet that does not authenticate must not be written");
+	assert!(rig.lane_is("dropped.bad_tag", 1), "the bad tag was not counted");
+	let lane = rig.lane();
+	assert_eq!(lane["dropped"]["bad_tag"], 1);
+	assert_eq!(lane["packets_out"]["leader"], 0);
+	rig.stop();
+}
+
+#[test]
+fn a_tampered_packet_is_dropped_as_bad_tag() {
+	let mut rig = Rig::new("tamper");
+	rig.run();
+	rig.handshake();
+	let peer = rig.peer();
+	let key = wire::key_of(&wire::key_bytes(&master(), SEAT, "leader", 1));
+	let head = Header { period: 1, feed: wire::LEADER, boot_salt: BOOT, seq: 2 };
+	let mut packet = Vec::new();
+	let len = wire::seal(&key, &head, &shred(100), &mut packet).unwrap();
+	packet[wire::HEADER_LEN] ^= 1;
+	rig.sender.sock.send_to(&packet[..len], peer).unwrap();
+	assert!(rig.nothing(&rig.leader));
+	assert!(rig.lane_is("dropped.bad_tag", 1), "the tampered packet was not counted");
+	rig.stop();
+}
+
+#[test]
+fn an_unknown_key_period_asks_the_site_for_the_keys_again() {
+	let mut rig = Rig::new("unknown");
+	rig.run();
+	rig.handshake();
+	let before = rig.site.key_calls.load(Ordering::Relaxed);
+	rig.send_data(77, "leader", 1, &shred(100));
+	assert!(rig.wait_for(|| rig.lane()["dropped"]["unknown_period"].as_u64().unwrap_or(0) >= 1, 8));
+	// 11: one fetch for it, and never more than one a second.
+	assert!(rig.wait_for(|| rig.site.key_calls.load(Ordering::Relaxed) > before, 8),
+		"an unknown key period must trigger one key fetch");
+	assert!(rig.nothing(&rig.leader));
+	rig.stop();
+}
+
+#[test]
+fn the_next_periods_keys_are_accepted_before_the_period_ends() {
+	let mut rig = Rig::new("next");
+	rig.site.offer_next.store(true, Ordering::Relaxed);
+	rig.run();
+	rig.handshake();
+	let calls = rig.site.key_calls.load(Ordering::Relaxed);
+	rig.send_data(2, "leader", 1, &shred(100));
+	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100),
+		"the next period's keys must be held before the current period ends");
+	assert_eq!(rig.site.key_calls.load(Ordering::Relaxed), calls,
+		"accepting the next period must not need another fetch");
+	rig.stop();
+}
+
+#[test]
+fn the_feed_moves_on_when_the_period_ends() {
+	let mut rig = Rig::new("rollover");
+	// Period 1 ends in one second, so the daemon's own timer is what moves it on.
+	rig.site.ends.store(now() + 1, Ordering::Relaxed);
+	rig.run();
+	rig.handshake();
+	rig.send_data(1, "leader", 1, &shred(100));
+	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100));
+	// The site moves to period 2 while the daemon's copy of period 1 runs out.
+	rig.site.period.store(2, Ordering::Relaxed);
+	rig.site.ends.store(now() + 300, Ordering::Relaxed);
+	assert!(rig.wait_for(|| rig.site.key_calls.load(Ordering::Relaxed) >= 2, 8),
+		"an ended period must trigger a fetch");
+	assert!(rig.wait_for(|| rig.lane()["key_period"].as_u64() == Some(2), 8));
+	rig.send_data(2, "leader", 1, &shred(200));
+	assert_eq!(rig.got(&rig.leader).unwrap(), shred(200));
+	rig.stop();
+}
+
+// The site offers the next period's keys only in the last 60 s of a period (R6), and
+// korona-quasar never re-sends a shred, so a rollover that waits for the period to end loses
+// every shred between the end and the fetch. Scaled to seconds: period 1 ends 6 s after the
+// first fetch, the site offers next_keys only in the last 2 s, and the daemon prefetches 1 s
+// before the end (cfg.key_prefetch, the test override of KEY_PREFETCH_S). The sender moves to
+// period 2 exactly at period_ends, so the first packet of the new period must already open.
+#[test]
+fn the_new_periods_first_packets_open_at_the_rollover() {
+	let mut rig = Rig::new("prefetch");
+	rig.site.ends.store(now() + 6, Ordering::Relaxed);
+	rig.site.offer_next.store(true, Ordering::Relaxed);
+	rig.site.next_window.store(2, Ordering::Relaxed);
+	rig.cfg.key_prefetch = Duration::from_secs(1);
+	rig.run();
+	rig.handshake();
+	// The first fetch is outside the window, so the daemon holds period 1 only.
+	assert_eq!(rig.lane()["key_period"].as_u64(), Some(1));
+	assert_eq!(rig.lane()["dropped"]["unknown_period"], 0);
+	rig.send_data(1, "leader", 1, &shred(100));
+	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100), "period 1 must open");
+	// The sender moves to period 2 exactly when period 1 ends, and sends its first 8 shreds.
+	let ends = rig.site.ends.load(Ordering::Relaxed);
+	while now() < ends {
+		thread::sleep(Duration::from_millis(20));
+	}
+	rig.site.period.store(2, Ordering::Relaxed);
+	rig.site.ends.store(now() + 300, Ordering::Relaxed);
+	for seq in 1..=8 {
+		rig.send_data(2, "leader", seq, &shred(100));
+	}
+	for seq in 1..=8 {
+		let got = rig.got(&rig.leader);
+		assert!(got == Some(shred(100)),
+			"the new period's shred {seq} never arrived decrypted: {got:?}");
+	}
+	let lane = rig.lane();
+	assert_eq!(lane["dropped"]["unknown_period"], 0,
+		"a rollover must not drop a shred: {lane}");
+	rig.stop();
+}
+
+#[test]
+fn a_sender_that_stops_acking_is_re_helloed() {
+	let mut rig = Rig::new("rehello");
+	rig.run();
+	assert!(rig.wait_for(|| rig.sender.keepalives.load(Ordering::Relaxed) >= 1, 8));
+	rig.sender.quiet.store(true, Ordering::Relaxed);
+	let hellos = rig.sender.hellos.load(Ordering::Relaxed);
+	// cfg.ack_stop is 2 s in the rig.
+	assert!(rig.wait_for(|| rig.sender.hellos.load(Ordering::Relaxed) > hellos, 6),
+		"a sender that stops ACKing must be re-HHELLOed");
+	rig.stop();
+}
+
+#[test]
+fn a_short_packet_is_counted_and_dropped() {
+	let mut rig = Rig::new("short");
+	rig.run();
+	let peer = rig.peer();
+	rig.sender.sock.send_to(b"KLZ1junk", peer).unwrap();
+	assert!(rig.wait_for(|| rig.lane()["dropped"]["short"].as_u64().unwrap_or(0) >= 1, 8));
+	assert!(rig.nothing(&rig.leader));
+	rig.stop();
+}
+
+#[test]
+fn egress_off_is_named_in_status_when_the_flag_is_absent() {
+	// Stage 4a: a run without --egress still answers the question in status.json, so a
+	// customer or an operator can tell "not asked for" from "asked for and failed".
+	let mut rig = Rig::new("egress-off");
+	rig.run();
+	let egress = rig.status()["egress"].clone();
+	assert_eq!(egress["state"].as_str(), Some("off"), "{egress}");
+	assert_eq!(egress["reason"].as_str(), Some("not enabled"), "{egress}");
+	assert!(egress.get("devices").is_none(), "{egress}");
+	rig.stop();
+}
+
+#[test]
+fn a_burst_of_shreds_costs_under_200_microseconds_each() {
+	let mut rig = Rig::new("burst");
+	rig.run();
+	rig.handshake();
+	let (total, chunk) = (2048usize, 32usize);
+	let body = shred(1232);
+	let start = Instant::now();
+	for sent in (0..total).step_by(chunk) {
+		for seq in sent..sent + chunk {
+			rig.send_data(1, "leader", seq as u64, &body);
+		}
+		for _ in 0..chunk {
+			assert_eq!(rig.got(&rig.leader).unwrap(), body, "packet {sent}");
+		}
+	}
+	let per = start.elapsed().as_micros() as usize / total;
+	assert!(per < 200, "{total} packets took {} us each", per);
+	assert!(rig.lane_is("packets_out.leader", total as u64), "not every packet was written");
+	let lane = rig.lane();
+	assert_eq!(lane["dropped"]["bad_tag"], 0);
+	rig.stop();
+}
+
+fn cli(site: &str, dir: &PathBuf, extra: &[&str]) -> (i32, String) {
+	let exe = env!("CARGO_BIN_EXE_korona-liaison");
+	let out = std::process::Command::new(exe).arg("run").arg("--site").arg(site)
+		.arg("--state-dir").arg(dir).args(extra).output().unwrap();
+	(out.status.code().unwrap_or(-1),
+		format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn a_paid_lease_with_no_sender_is_not_run() {
+	let dir = dir("nosender");
+	let site = Arc::new(Site::default());
+	site.period.store(1, Ordering::Relaxed);
+	site.ends.store(now() + 300, Ordering::Relaxed);
+	let (url, _keep) = fake_site(site.clone());
+	let key = machine();
+	state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
+		pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
+	let (code, text) = cli(&url, &dir, &["--leader-out", "127.0.0.1:20701",
+		"--complete-out", "127.0.0.1:20702"]);
+	assert_eq!(code, 2);
+	assert!(text.contains("no Private sender yet"), "{text}");
+	assert!(text.contains("No lease to run"), "{text}");
+}
+
+#[test]
+fn a_loopback_sender_is_refused_without_the_test_flag() {
+	let dir = dir("loopback");
+	let site = Arc::new(Site::default());
+	*site.sender.lock().unwrap() = "127.0.0.1:20630".into();
+	site.period.store(1, Ordering::Relaxed);
+	site.ends.store(now() + 300, Ordering::Relaxed);
+	let (url, _keep) = fake_site(site.clone());
+	let key = machine();
+	state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
+		pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
+	let (code, text) = cli(&url, &dir, &["--leader-out", "127.0.0.1:20703",
+		"--complete-out", "127.0.0.1:20704"]);
+	assert_eq!(code, 2);
+	assert!(text.contains("is loopback"), "{text}");
+}
+
+#[test]
+fn an_output_that_is_not_local_is_refused() {
+	let dir = dir("remoteout");
+	let site = Arc::new(Site::default());
+	*site.sender.lock().unwrap() = "127.0.0.1:20631".into();
+	site.period.store(1, Ordering::Relaxed);
+	site.ends.store(now() + 300, Ordering::Relaxed);
+	let (url, _keep) = fake_site(site.clone());
+	let key = machine();
+	state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
+		pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
+	let (code, text) = cli(&url, &dir, &["--allow-loopback-sender", "--leader-out",
+		"10.0.0.1:20705", "--complete-out", "127.0.0.1:20706"]);
+	assert_eq!(code, 2);
+	assert!(text.contains("is not local"), "{text}");
+}
+
+#[test]
+fn a_bad_config_line_is_named() {
+	let dir = dir("badconfig");
+	let path = dir.join("liaison.toml");
+	fs::write(&path, "[ams]\nleader_out = \"127.0.0.1:20707\"\nbogus = \"1.2.3.4:5\"\n").unwrap();
+	let (code, text) = cli("http://127.0.0.1:1", &dir, &["--config", path.to_str().unwrap()]);
+	assert_eq!(code, 2);
+	assert!(text.contains("liaison.toml:3: unknown key bogus"), "{text}");
+}
+
+
+// ---- Stage 4b: the signed report chain ----
+
+// A window source the test feeds by hand: the report thread's contract without
+// a BPF program
+// and without touching the host's interfaces.
+struct Feed {
+	given: Mutex<Vec<Window>>,
+	state: String,
+}
+
+impl Feed {
+	fn new(state: &str) -> Arc<Feed> {
+		Arc::new(Feed { given: Mutex::new(Vec::new()), state: state.to_string() })
+	}
+
+	fn give(&self, win: Window) {
+		self.given.lock().unwrap().push(win);
+	}
+}
+
+impl Source for Feed {
+	fn windows(&self) -> Vec<Window> {
+		std::mem::take(&mut *self.given.lock().unwrap())
+	}
+
+	fn state(&self) -> String {
+		self.state.clone()
+	}
+}
+
+fn window(seq: i64) -> Window {
+	Window { start: seq * 300, close: seq * 300 + 300, t: now(),
+        // t is the wall clock at the close, so the age rule (paid always,
+        // primed hourly) reads
+		// a fresh window as fresh.
+		seconds: 300, host_p20_bps: 1_000_000, host_p50_bps: 2_000_000,
+		shredsize_p20_pps: 60, shred_match: 0, top_dst_p20_bps: 400_000, canary: 1, dsts: 3,
+		dst_overflow: false }
+}
+
+fn wait_until(what: impl Fn() -> bool, secs: u64) -> bool {
+	let until = Instant::now() + Duration::from_secs(secs);
+	while Instant::now() < until {
+		if what() {
+			return true;
+		}
+		thread::sleep(Duration::from_millis(25));
+	}
+	false
+}
+
+fn report_spec(url: &str, d: &Path, mode: &str, upload_every: Duration) -> Spec {
+	Spec { site: url.to_string(), seed: machine().seed_b64(), id: MACHINE_ID,
+		region: "ams".into(), mode: mode.into(), dir: d.to_path_buf(), upload_every,
+		keepalive_sent: Arc::new(AtomicBool::new(true)) }
+}
+
+#[test]
+fn the_report_chain_is_uploaded_and_a_restart_continues_it() {
+	let site = Arc::new(Site::default());
+	let (url, _site) = fake_site(site.clone());
+	let d = dir("report-chain");
+	let feed = Feed::new("on");
+	let rows = Rows::default();
+	let stop = Arc::new(AtomicBool::new(false));
+	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
+	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::from_secs(3600)),
+		feed.clone(), chain.clone(), rows.clone(), stop.clone());
+	feed.give(window(1));
+	feed.give(window(2));
+	assert!(wait_until(|| site.chain.lock().unwrap().len() == 2, 8),
+		"the site stored {} of the two entries", site.chain.lock().unwrap().len());
+	stop.store(true, Ordering::Relaxed);
+	handle.join().unwrap();
+    // The chain file is what a restart reads, and it must carry both entries'
+    // state.
+	let stored: Value = serde_json::from_str(&fs::read_to_string(d.join("report-ams.json"))
+		.unwrap()).unwrap();
+	assert_eq!(stored["seq"], 2);
+	assert_eq!(stored["unsent"].as_array().unwrap().len(), 0);
+	assert_eq!(stored["chain_break"], false);
+    // Restart: a fresh chain from the file continues the same chain, never
+    // starts a new one.
+	let stop = Arc::new(AtomicBool::new(false));
+	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
+	assert_eq!(chain.lock().unwrap().seq(), 2);
+	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::from_secs(3600)),
+		feed.clone(), chain.clone(), rows.clone(), stop.clone());
+	feed.give(window(3));
+	assert!(wait_until(|| site.chain.lock().unwrap().len() == 3, 8),
+		"the restarted thread did not continue the chain");
+	stop.store(true, Ordering::Relaxed);
+	handle.join().unwrap();
+}
+
+#[test]
+fn an_entry_a_keys_request_carried_is_reconciled_as_already_recorded() {
+	let site = Arc::new(Site::default());
+	let (url, _site) = fake_site(site.clone());
+	let d = dir("report-keys");
+	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
+	{
+		let mut c = chain.lock().unwrap();
+		c.push(&window(1), vec![], false);
+		c.save(&d);
+	}
+    // R6: the keys request carries the newest unsent entry, and the site stores
+    // it there.
+	let client = Client::new(http::parse_site(&url).unwrap(), machine(), Some(MACHINE_ID));
+	let carried = chain.lock().unwrap().newest_unsent();
+	let answer = client.keys("ams", "paid", carried.as_ref()).unwrap();
+	assert!(answer["ok"].as_bool().unwrap());
+	assert_eq!(site.report_in_keys.load(Ordering::Relaxed), 1);
+    // The report thread then posts the same entry and must read the site's
+    // "already
+    // recorded" as proof it landed, dropping it from the queue without breaking
+    // the chain.
+	let feed = Feed::new("on");
+	let rows = Rows::default();
+	let stop = Arc::new(AtomicBool::new(false));
+	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::ZERO),
+		feed, chain.clone(), rows.clone(), stop.clone());
+	assert!(wait_until(|| chain.lock().unwrap().unsent() == 0, 8),
+		"the already-recorded entry stayed in the queue");
+	assert!(!chain.lock().unwrap().broken());
+	assert_eq!(site.chain.lock().unwrap().len(), 1);
+	assert!(site.report_calls.load(Ordering::Relaxed) >= 1);
+	stop.store(true, Ordering::Relaxed);
+	handle.join().unwrap();
+}
+
+#[test]
+fn a_primed_lease_reports_only_when_red_or_the_hour_is_up() {
+	let site = Arc::new(Site::default());
+	let (url, _site) = fake_site(site.clone());
+	let d = dir("report-primed");
+	// upload_every is the hour; a green window must not upload, a red one must.
+	let feed = Feed::new("on");
+	let rows = Rows::default();
+	let stop = Arc::new(AtomicBool::new(false));
+	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
+	let handle = report::spawn(report_spec(&url, &d, "primed", Duration::from_secs(3600)),
+		feed.clone(), chain.clone(), rows.clone(), stop.clone());
+	feed.give(window(1));
+	thread::sleep(Duration::from_millis(400));
+	assert_eq!(chain.lock().unwrap().unsent(), 1, "a green primed window uploaded");
+	assert_eq!(site.report_calls.load(Ordering::Relaxed), 0);
+	let mut red = window(2);
+	red.shred_match = 3;
+	feed.give(red);
+    // A red primed lease uploads the whole backlog: the site needs every link
+    // of the chain,
+	// so the green entry it had not taken yet goes with the red one.
+	assert!(wait_until(|| site.chain.lock().unwrap().len() == 2, 8),
+		"a red primed window did not upload at once");
+	assert_eq!(chain.lock().unwrap().unsent(), 0);
+	stop.store(true, Ordering::Relaxed);
+	handle.join().unwrap();
+}

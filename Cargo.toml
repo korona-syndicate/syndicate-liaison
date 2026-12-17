@@ -1,0 +1,41 @@
+[package]
+name = "korona-liaison"
+version = "0.4.0"
+edition = "2021"
+
+# Customer-side Liaison (korona-syndicate stage 2a, 2b and 4): the CLI, its
+# signed client, the
+# wire protocol, the daemon, the egress hook and the signed report chain.
+# Design:
+# MASTER-LIAISON.md 4.1-4.5, 9-11, R5 (egress), R9 (URLs, reproducible build),
+# R10 (rules),
+# R11 (primed and paid).
+# rustls with ring, no OpenSSL, so the musl build is static.
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = "0.10"
+serde_json = "1"
+base64 = "0.22"
+# The DATA key (HKDF-SHA256) and the AEAD (AES-256-GCM), the same ring rustls uses.
+ring = "0.17"
+# recvmmsg and the socket options: no syscall crate, no unsafe wrapper of our own.
+libc = "0.2"
+# Stage 4a egress hook: load, attach and read the BPF program in bpf/egress.c.
+aya = "0.14"
+
+[lib]
+name = "korona_liaison"
+path = "src/lib.rs"
+
+[[bin]]
+name = "korona-liaison"
+path = "src/main.rs"
+
+# The egress lab drives its own process tree (it re-execs itself as the fake sender
+# inside a network namespace), so it does not use the libtest harness.
+[[test]]
+name = "egress_lab"
+path = "tests/egress_lab.rs"
+harness = false

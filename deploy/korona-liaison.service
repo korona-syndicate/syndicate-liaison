@@ -1,0 +1,56 @@
+# korona-liaison 0.4.0: runs on the customer's own box. It holds the machine
+# key, keeps the
+# path to the region sender open (HELLO, COOKIE, signed KEEPALIVE, ACK), fetches the site's
+# DATA keys over HTTPS, decrypts the shreds and writes the plaintext to the local output
+# sockets in liaison.toml. Nothing is served: it is a client, so it needs no firewall hole.
+# --egress adds the egress counters: a tcx filter (clsact fallback) on every real interface
+# and on every tunnel interface, counting packets, bytes, shred-sized datagrams and how many
+# carried a signature the site just sent. It needs CAP_BPF and CAP_NET_ADMIN and nothing
+# else: it never changes a route, a qdisc other than its own clsact, or a packet. Drop the
+# flag to run without it. If the kernel refuses the load the daemon still streams, and
+# status.json says why under "egress". --egress also closes a measurement window
+# every
+# window_secs seconds (300 by default, each close shifted at random inside the
+# jitter): the
+# window's percentiles, its per-destination floor and the environment flags are
+# hashed into a
+# signed chain in report-<region>.json and uploaded to the site (every window on
+# a paid
+# lease; on a primed lease hourly, or at once when a window is red). The chain
+# is append-only:
+# a restart continues it, and a broken link stops uploads rather than reset it.
+# Before the first start, on this box:
+#   korona-liaison login            (writes /var/lib/korona-liaison; the site must already
+#                                   hold a paid lease for this machine)
+#   /etc/korona-liaison/liaison.toml  names the local outputs, e.g.
+#     [ams]
+#     leader_out = "127.0.0.1:20707"
+#     complete_out = "127.0.0.1:20708"
+# With no [region] section the two lines are the default for every region. A run with no
+# output for a region it holds exits at once and says which one is missing.
+# status.json is written in the state dir: what the daemon sees right now (key period, keys
+# age, packets in and out, what it dropped, the ACK round trip, the closed
+# windows, and one
+# report row per region: seq, chain head, entries waiting to upload, last
+# upload).
+[Unit]
+Description=Korona Liaison (site keys and the shred feed to the local outputs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/korona-liaison run --egress
+Restart=always
+RestartSec=2
+StateDirectory=korona-liaison
+User=root
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
