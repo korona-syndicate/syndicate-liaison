@@ -1,0 +1,10 @@
+# Syndicate Liaison downloads
+
+| Version | File | sha256 |
+|---|---|---|
+| 0.6.1 | [syndicate-liaison-0.6.1-linux-x86_64](https://github.com/korona-syndicate/syndicate-liaison/raw/releases/syndicate-liaison-0.6.1-linux-x86_64) | `009d8c4c3a3421d4b9c56614e24a8096f57196212d27d3123a6a91dfcfe2280f` |
+
+For 64-bit Intel or AMD Linux. One static file, no other packages needed.
+
+The easy way is the install script on the
+[main branch](https://github.com/korona-syndicate/syndicate-liaison#install).
