@@ -1,4 +1,4 @@
-// korona-liaison: the customer-side command line (korona-syndicate stage 2a and 2b).
+// syndicate-liaison: the customer-side command line (korona-syndicate 2a, 2b).
 // login, prime, start, release, status, whoami, run. Exit 0 ok, 1 refused by the
 // site, 2 usage or local error.
 
@@ -17,8 +17,8 @@ use std::thread::sleep;
 use std::time::Duration;
 
 const DEFAULT_SITE: &str = "https://www.koronasyndicate.com";
-const DEFAULT_DIR: &str = "/var/lib/korona-liaison";
-const DEFAULT_CONFIG: &str = "/etc/korona-liaison/liaison.toml";
+const DEFAULT_DIR: &str = "/var/lib/syndicate-liaison";
+const DEFAULT_CONFIG: &str = "/etc/syndicate-liaison/liaison.toml";
 const MODES: [&str; 2] = ["primed", "paid"];
 
 struct Args {
@@ -78,13 +78,15 @@ fn run() -> i32 {
 }
 
 fn usage() {
-	println!("Usage: korona-liaison login [--token-file PATH] [--label NAME]");
-	println!("       korona-liaison prime <ams|fra|ny>");
-	println!("       korona-liaison start <region> [--feeds leader|complete|both]");
-	println!("       korona-liaison release <region> [--mode primed|paid]");
-	println!("       korona-liaison status [region]");
-	println!("       korona-liaison whoami");
-	println!("       korona-liaison run [--region R] [--config PATH]");
+	println!("Usage: syndicate-liaison login [--token-file PATH] \
+		[--label NAME]");
+	println!("       syndicate-liaison prime <ams|fra|ny>");
+	println!("       syndicate-liaison start <region> \
+		[--feeds leader|complete|both]");
+	println!("       syndicate-liaison release <region> [--mode primed|paid]");
+	println!("       syndicate-liaison status [region]");
+	println!("       syndicate-liaison whoami");
+	println!("       syndicate-liaison run [--region R] [--config PATH]");
 	println!("Options: --site URL (default {DEFAULT_SITE}), --state-dir PATH \
 		(default {DEFAULT_DIR}), --force");
 	println!("run: --config PATH (default {DEFAULT_CONFIG}), --leader-out \"ip:port\", \
@@ -158,6 +160,15 @@ fn value(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, St
 	it.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
+// $wpdb returns every id as a string: read a number or a parseable string.
+fn id_of(row: &Value) -> Option<i64> {
+	match row.get("id") {
+		Some(Value::Number(n)) => n.as_i64(),
+		Some(Value::String(s)) => s.parse().ok(),
+		_ => None,
+	}
+}
+
 fn secs(it: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
 	value(it, flag)?
 		.parse::<u64>()
@@ -224,13 +235,13 @@ fn other_site(site: &str) -> String {
 
 fn logged_in(args: &Args) -> Result<Client, String> {
 	let Some(state) = state::load(&args.dir)? else {
-		return Err("Not logged in. Run: korona-liaison login".into());
+		return Err("Not logged in. Run: syndicate-liaison login".into());
 	};
 	if state.site != args.site {
 		return Err(other_site(&state.site));
 	}
 	let Some(id) = state.machine_id else {
-		return Err("Not logged in. Run: korona-liaison login".into());
+		return Err("Not logged in. Run: syndicate-liaison login".into());
 	};
 	Ok(Client::new(http::parse_site(&args.site)?, machine(&state)?, Some(id)))
 }
@@ -362,10 +373,13 @@ fn lease(args: &Args, mode: &str) -> i32 {
 	match client.lease_start(region, mode, feeds) {
 		Ok(answer) => {
 			let action = answer.get("action").and_then(Value::as_str).unwrap_or("started");
+			// $wpdb rows: the site returns the lease id as a string.
+			let id = answer.get("lease").and_then(id_of).unwrap_or_default();
 			if mode == "primed" {
-				println!("Primed {region}. Lease {action}.");
+				println!("Primed {region}. Lease {action}, id {id}.");
 			} else {
-				println!("Started {region} as paid ({feeds}). Lease {action}.");
+				println!("Started {region} as paid ({feeds}). \
+					Lease {action}, id {id}.");
 			}
 			0
 		}
@@ -409,7 +423,7 @@ fn status(args: &Args) -> i32 {
 		Err(e) => return refused(e),
 	};
 	let machine = me.get("machine").unwrap_or(&Value::Null);
-	let id = machine.get("id").and_then(Value::as_i64).unwrap_or_default();
+	let id = id_of(machine).unwrap_or_default();
 	println!("Machine {id}.");
 	let want = args.region.clone();
 	let leases = me.get("leases").and_then(Value::as_array);
@@ -448,6 +462,7 @@ fn whoami(args: &Args) -> i32 {
 			0
 		}
 		Some(_) => err("Machine key ready, not logged in yet."),
-		None => err(format!("No machine key in {}. Run: korona-liaison login", args.dir.display())),
+		None => err(format!("No machine key in {}. \
+			Run: syndicate-liaison login", args.dir.display())),
 	}
 }

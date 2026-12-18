@@ -25,8 +25,8 @@ static void *(*bpf_map_lookup_elem)(void *map, const void *key) =
 static long (*bpf_map_update_elem)(void *map, const void *key, const void *value,
 	__u64 flags) = (void *)BPF_FUNC_map_update_elem;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *)BPF_FUNC_ktime_get_ns;
-static long (*bpf_skb_pull_data)(struct __sk_buff *ctx, __u32 len) =
-	(void *)BPF_FUNC_skb_pull_data;
+static long (*bpf_skb_load_bytes)(const void *ctx, __u32 offset, void *buf, __u32 len) =
+	(void *)BPF_FUNC_skb_load_bytes;
 
 // skb->protocol and ethhdr.h_proto are __be16, so every protocol compare is against the
 // byte-swapped constant (measured: an IPv4 frame reads ctx->protocol as 0x0008 on bpfel).
@@ -162,13 +162,93 @@ static __u32 dst_bucket(__u64 bytes)
 	return k >= DST_BUCKETS ? DST_BUCKETS - 1 : k;
 }
 
+// d->hist[k] with a runtime k is a variable offset added to a map_value pointer, which the
+// verifier refuses without CAP_SYS_ADMIN (only immediate offsets are allowed on a map value,
+// and on the stack too). The bucket is bounded to 0..DST_BUCKETS-1, so each increment uses an
+// immediate index. A single 32-way dispatch makes clang emit a bounds-trap call (__bpf_trap),
+// which clang records as a ksymbol in a .ksyms BTF section that aya-obj 0.3.0 cannot size;
+// splitting into four 8-way groups keeps clang's dispatch small enough to avoid the trap.
+static void hist_inc(struct dst *d, __u64 bytes)
+{
+	__u32 k = dst_bucket(bytes);
+	if (k < 8) {
+		if (k == 0)
+			d->hist[0]++;
+		else if (k == 1)
+			d->hist[1]++;
+		else if (k == 2)
+			d->hist[2]++;
+		else if (k == 3)
+			d->hist[3]++;
+		else if (k == 4)
+			d->hist[4]++;
+		else if (k == 5)
+			d->hist[5]++;
+		else if (k == 6)
+			d->hist[6]++;
+		else
+			d->hist[7]++;
+	} else if (k < 16) {
+		if (k == 8)
+			d->hist[8]++;
+		else if (k == 9)
+			d->hist[9]++;
+		else if (k == 10)
+			d->hist[10]++;
+		else if (k == 11)
+			d->hist[11]++;
+		else if (k == 12)
+			d->hist[12]++;
+		else if (k == 13)
+			d->hist[13]++;
+		else if (k == 14)
+			d->hist[14]++;
+		else
+			d->hist[15]++;
+	} else if (k < 24) {
+		if (k == 16)
+			d->hist[16]++;
+		else if (k == 17)
+			d->hist[17]++;
+		else if (k == 18)
+			d->hist[18]++;
+		else if (k == 19)
+			d->hist[19]++;
+		else if (k == 20)
+			d->hist[20]++;
+		else if (k == 21)
+			d->hist[21]++;
+		else if (k == 22)
+			d->hist[22]++;
+		else
+			d->hist[23]++;
+	} else {
+		if (k == 24)
+			d->hist[24]++;
+		else if (k == 25)
+			d->hist[25]++;
+		else if (k == 26)
+			d->hist[26]++;
+		else if (k == 27)
+			d->hist[27]++;
+		else if (k == 28)
+			d->hist[28]++;
+		else if (k == 29)
+			d->hist[29]++;
+		else if (k == 30)
+			d->hist[30]++;
+		else
+			d->hist[31]++;
+	}
+}
+
 // One counted second of one destination: fold the second that just closed into its
 // histogram bucket, then add these bytes to the second that is open.
 static void dst_stamp(struct dst *d, __u64 sec, __u64 len)
 {
 	if (d->sec != sec) {
 		if (d->cur)
-			d->hist[dst_bucket(d->cur)]++;
+			hist_inc(d, d->cur);
 		d->sec = sec;
 		d->cur = 0;
 	}
@@ -220,48 +300,47 @@ static __u32 dst_hash(const __u8 *ip, int v6)
 	return h ? h : 1;
 }
 
-// Inspect the first UDP datagram in the skb. Packet pointers are kept inside this function:
-// the verifier does not let a packet pointer cross a function boundary. For a GSO skb the
-// inspected length is the first segment's payload. The destination address is
-// hashed here and
-// only the hash leaves the function.
+// Inspect the first UDP datagram in the skb. Every field is read with
+// bpf_skb_load_bytes at a scalar offset into a stack buffer. Without CAP_SYS_ADMIN
+// the verifier refuses variable pointer arithmetic on a packet pointer (the payload
+// sits at l3 + ihl, and ihl is a runtime value) and refuses clang reusing a
+// spilled packet pointer's stack slot for a scalar, so no packet pointer is held.
+// For a GSO skb the inspected length is the first segment's payload. The
+// destination address is hashed here and only the hash leaves the function.
 static void inspect(struct __sk_buff *ctx, __u8 kind, __u32 *sized, __u32 *match,
 	__u32 *canary, __u32 *variant, __u32 *dkey)
 {
-	void *data = (void *)(long)ctx->data;
-	void *end = (void *)(long)ctx->data_end;
-	void *l3 = data;
+	__u32 l3_off = 0;
 	__u16 proto;
 	__u32 segs = ctx->gso_segs;
 	__u32 len = 0;
+	__be16 hproto;
 
 	if (kind == 1) {
-		struct ethhdr *eth = data;
-		if ((void *)(eth + 1) > end)
+		if (bpf_skb_load_bytes(ctx, 12, &hproto, sizeof(hproto)) != 0)
 			return;
-		proto = eth->h_proto;
-		l3 = (void *)(eth + 1);
+		proto = hproto;
+		l3_off = 14;
 		if (proto == BE16(ETH_P_8021Q) || proto == BE16(ETH_P_8021AD)) {
-			__be16 *inner = (void *)(l3 + 4);
-			if ((void *)(inner + 1) > end)
+			if (bpf_skb_load_bytes(ctx, 16, &hproto, sizeof(hproto)) != 0)
 				return;
-			proto = *inner;
-			l3 = (void *)(l3 + 4);
+			proto = hproto;
+			l3_off = 18;
 		}
 	} else {
 		proto = (__u16)ctx->protocol;
 	}
 
 	if (proto == BE16(ETH_P_IP)) {
-		struct iphdr *ip = l3;
-		if ((void *)(ip + 1) > end)
+		struct iphdr ip;
+		if (bpf_skb_load_bytes(ctx, l3_off, &ip, sizeof(ip)) != 0)
 			return;
-		int ihl = (ip->ihl & 0x0f) * 4;
-		if (ihl < 20 || ip->protocol != IPPROTO_UDP)
+		int ihl = (ip.ihl & 0x0f) * 4;
+		if (ihl < 20 || ip.protocol != IPPROTO_UDP)
 			return;
-		*dkey = dst_hash((__u8 *)&ip->daddr, 0);
+		*dkey = dst_hash((__u8 *)&ip.daddr, 0);
 		if (segs <= 1) {
-			int total = __builtin_bswap16(ip->tot_len);
+			int total = __builtin_bswap16(ip.tot_len);
 			if (total < ihl + 8 || total > 65535)
 				return;
 			len = total - ihl - 8;
@@ -270,35 +349,32 @@ static void inspect(struct __sk_buff *ctx, __u8 kind, __u32 *sized, __u32 *match
 			if (len < 8)
 				return;
 		}
-		void *udp = l3 + ihl;
-		if (udp + 8 > end)
-			return;
-		void *payload = udp + 8;
+		__u32 pay = l3_off + ihl + 8;
+		__u8 head[4];
+		__u8 wide[65];
 		if (len >= SHRED_MIN && len <= SHRED_MAX)
 			*sized = segs > 1 ? segs : 1;
-		if (len > 0 && payload + 4 <= end) {
-			__u8 *p = payload;
-			*canary = p[0] == 'K' && p[1] == 'L' && p[2] == 'K' && p[3] == '1';
-			if (len > 64 && payload + 65 <= end)
-				*variant = is_variant(p[64]);
-			if (len >= SIG_LEN && payload + SIG_LEN <= end) {
-				if (bpf_map_lookup_elem(&sigs, p))
+		if (len > 0 && bpf_skb_load_bytes(ctx, pay, head, 4) == 0) {
+			*canary = head[0] == 'K' && head[1] == 'L'
+				&& head[2] == 'K' && head[3] == '1';
+			if (len > 64 && bpf_skb_load_bytes(ctx, pay, wide, 65) == 0)
+				*variant = is_variant(wide[64]);
+			int sig = bpf_skb_load_bytes(ctx, pay, wide, SIG_LEN);
+			if (len >= SIG_LEN && sig == 0) {
+				if (bpf_map_lookup_elem(&sigs, wide))
 					*match = 1;
 			}
 		}
 		return;
 	}
 	if (proto == BE16(ETH_P_IPV6)) {
-		struct ipv6hdr *ip6 = l3;
-		if ((void *)(ip6 + 1) > end)
+		struct ipv6hdr ip6;
+		if (bpf_skb_load_bytes(ctx, l3_off, &ip6, sizeof(ip6)) != 0)
 			return;
-		if (ip6->nexthdr != IPPROTO_UDP)
-			return;
-		void *udp = l3 + sizeof(*ip6);
-		if (udp + 8 > end)
+		if (ip6.nexthdr != IPPROTO_UDP)
 			return;
 		if (segs <= 1) {
-			__u32 l4 = __builtin_bswap16(ip6->payload_len);
+			__u32 l4 = __builtin_bswap16(ip6.payload_len);
 			if (l4 < 8)
 				return;
 			len = l4 - 8;
@@ -307,16 +383,19 @@ static void inspect(struct __sk_buff *ctx, __u8 kind, __u32 *sized, __u32 *match
 			if (len < 8)
 				return;
 		}
-		void *payload = udp + 8;
+		__u32 pay = l3_off + sizeof(ip6) + 8;
+		__u8 head[4];
+		__u8 wide[65];
 		if (len >= SHRED_MIN && len <= SHRED_MAX)
 			*sized = segs > 1 ? segs : 1;
-		if (len > 0 && payload + 4 <= end) {
-			__u8 *p = payload;
-			*canary = p[0] == 'K' && p[1] == 'L' && p[2] == 'K' && p[3] == '1';
-			if (len > 64 && payload + 65 <= end)
-				*variant = is_variant(p[64]);
-			if (len >= SIG_LEN && payload + SIG_LEN <= end) {
-				if (bpf_map_lookup_elem(&sigs, p))
+		if (len > 0 && bpf_skb_load_bytes(ctx, pay, head, 4) == 0) {
+			*canary = head[0] == 'K' && head[1] == 'L'
+				&& head[2] == 'K' && head[3] == '1';
+			if (len > 64 && bpf_skb_load_bytes(ctx, pay, wide, 65) == 0)
+				*variant = is_variant(wide[64]);
+			int sig = bpf_skb_load_bytes(ctx, pay, wide, SIG_LEN);
+			if (len >= SIG_LEN && sig == 0) {
+				if (bpf_map_lookup_elem(&sigs, wide))
 					*match = 1;
 			}
 		}
@@ -363,18 +442,11 @@ int egress_hook(struct __sk_buff *ctx)
 		return TC_ACT_OK;
 	}
 
-	// A non-linear skb can stop short of the bytes the hook needs. Pull the headers plus
-	// the 65 payload bytes once, then re-read data/data_end before parsing.
-	void *data = (void *)(long)ctx->data;
-	void *end = (void *)(long)ctx->data_end;
-	__u32 linear = (__u32)((char *)end - (char *)data);
-	__u32 want = 160;
-	if (ctx->len < want)
-		want = ctx->len;
-	if (linear < want) {
-		if (bpf_skb_pull_data(ctx, want) != 0)
-			return TC_ACT_OK;
-	}
+	// inspect() reads every packet byte through bpf_skb_load_bytes, which works
+	// on a non-linear skb, so the hook no longer pulls the headers linear. The
+	// bounds checks that needed a linear skb (a pointer difference, a pointer plus
+	// a variable) are gone: with only CAP_BPF+CAP_NET_ADMIN the verifier refused
+	// them, and a fixed pull was a runtime failure on short local skbs.
 
 	__u32 sized = 0, match = 0, canary = 0, variant = 0, dkey = 0;
 	inspect(ctx, *kind, &sized, &match, &canary, &variant, &dkey);

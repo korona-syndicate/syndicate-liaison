@@ -53,7 +53,7 @@ pub fn call(target: &Target, method: &str, path: &str, body: &str,
 fn request_text(target: &Target, method: &str, path: &str, body: &str,
 	headers: &[(String, String)]) -> String {
 	let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {}\r\n\
-		User-Agent: korona-liaison/{}\r\nAccept: application/json\r\n\
+		User-Agent: syndicate-liaison/{}\r\nAccept: application/json\r\n\
 		Content-Type: application/json\r\nContent-Length: {}\r\n\
 		Connection: close\r\n", target.host, env!("CARGO_PKG_VERSION"), body.len());
 	for header in headers {

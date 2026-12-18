@@ -1,8 +1,9 @@
 // The signed Liaison client. Every call goes to
 // https://www.koronasyndicate.com/?rest_route=/korona/v1/liaison/<route> (R9:
 // plain permalinks, a bare /wp-json path 301s), and the route in the signing
-// string is that REST route (wp-mu/korona-liaison/lib.php:87).
+// string is that REST route (site/korona-liaison/lib.php:87).
 
+use crate::check::{self, BuildHashes};
 use crate::http::{self, Reply, Target};
 use crate::sign::{nonce, signing_string, Machine};
 use serde_json::{json, Value};
@@ -20,11 +21,12 @@ pub fn now() -> i64 {
 pub struct ApiError {
 	pub status: u16,
 	pub message: String,
+	pub data: Option<Value>,
 }
 
 impl ApiError {
 	pub fn transport(message: String) -> Self {
-		Self { status: 0, message }
+		Self { status: 0, message, data: None }
 	}
 }
 
@@ -32,11 +34,13 @@ pub struct Client {
 	site: Target,
 	key: Machine,
 	machine_id: Option<i64>,
+	build: BuildHashes,
 }
 
 impl Client {
 	pub fn new(site: Target, key: Machine, machine_id: Option<i64>) -> Self {
-		Self { site, key, machine_id }
+		let build = check::startup_hashes().clone();
+		Self { site, key, machine_id, build }
 	}
 
 	pub fn pubkey_b64(&self) -> String {
@@ -62,10 +66,17 @@ impl Client {
 			ApiError::transport(format!("The site answered with no JSON ({}).", reply.status))
 		})?;
 		if reply.status >= 400 {
-			let text = value.get("error").and_then(Value::as_str)
+			let msg = value
+				.get("error")
+				.and_then(Value::as_str)
 				.or_else(|| value.get("message").and_then(Value::as_str))
-				.unwrap_or(&reply.body);
-			return Err(ApiError { status: reply.status, message: text.to_string() });
+				.unwrap_or(&reply.body)
+				.to_string();
+			return Err(ApiError {
+				status: reply.status,
+				message: msg,
+				data: Some(value),
+			});
 		}
 		Ok(value)
 	}
@@ -111,18 +122,47 @@ impl Client {
 	// latest signed check (R6), which the site takes in the same call.
 	pub fn keys(&self, region: &str, mode: &str,
 		report: Option<&Value>) -> Result<Value, ApiError> {
-		let mut body = json!({"region": region, "mode": mode});
+		self.keys_checked(region, mode, report, None)
+	}
+
+	pub fn keys_checked(
+		&self,
+		region: &str,
+		mode: &str,
+		report: Option<&Value>,
+		check_answer: Option<&Value>,
+	) -> Result<Value, ApiError> {
+		let mut body = json!({
+			"region": region,
+			"mode": mode,
+			"exe_sha256": self.build.exe_sha256,
+			"bpf_sha256": self.build.bpf_sha256,
+		});
 		if let Some(entry) = report {
 			body["report"] = entry.clone();
+		}
+		if let Some(ans) = check_answer {
+			body["check_answer"] = ans.clone();
 		}
 		self.json("POST", &format!("{ROUTE_BASE}keys"), "", &body.to_string())
 	}
 
-    // POST liaison/report {region, mode, entry}, signed (R5): one entry of the
-    // hash chain.
-	// The site answers the verdict it gave the window.
-	pub fn report(&self, region: &str, mode: &str, entry: &Value) -> Result<Value, ApiError> {
-		let body = json!({"region": region, "mode": mode, "entry": entry}).to_string();
+	// POST liaison/report {region, mode, exe_sha256, bpf_sha256, entry},
+	// signed (R5, C75): one entry of the hash chain.
+	pub fn report(
+		&self,
+		region: &str,
+		mode: &str,
+		entry: &Value,
+	) -> Result<Value, ApiError> {
+		let body = json!({
+			"region": region,
+			"mode": mode,
+			"exe_sha256": self.build.exe_sha256,
+			"bpf_sha256": self.build.bpf_sha256,
+			"entry": entry,
+		})
+		.to_string();
 		self.json("POST", &format!("{ROUTE_BASE}report"), "", &body)
 	}
 }

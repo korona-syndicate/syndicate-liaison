@@ -2,7 +2,7 @@
 // window, each entry the sha256 of its canonical JSON, each entry linked to the previous by
 // its hash. Paid leases upload every entry at once; a primed lease uploads a batch hourly and
 // a red entry at once (MASTER-LIAISON.md 4.5, R5, R6, R11). The site's side of the same chain
-// is wp-mu/korona-liaison/lib.php (korona_liaison_canonical, korona_liaison_chain_ok).
+// is site/korona-liaison/lib.php (korona_liaison_canonical, korona_liaison_chain_ok).
 //
 // A broken chain is surfaced in status.json and the upload stops: the daemon never resets the
 // chain on its own, because a reset is what a tamper would look like from here.
@@ -61,7 +61,8 @@ impl Entry {
 		sha256_hex(self.canonical().as_bytes())
 	}
 
-	// The body the site's intake reads (korona-liaison.php korona_liaison_intake).
+	// The body the site's intake reads
+	// (site/korona-liaison.php korona_liaison_intake).
 	pub fn value(&self) -> Value {
 		json!({"seq": self.seq, "t": self.t, "window": self.window,
 			"host_p20_bps": self.host_p20_bps, "host_p50_bps": self.host_p50_bps,

@@ -1,5 +1,5 @@
 // The machine key and the string it signs. Both must match the server's own
-// rules in wp-mu/korona-liaison/lib.php (korona_liaison_signing_string and
+// rules in site/korona-liaison/lib.php (korona_liaison_signing_string and
 // korona_liaison_verify); tests/php_cross.rs proves it against PHP.
 
 use base64::engine::general_purpose::STANDARD;
@@ -99,7 +99,7 @@ mod tests {
 	#[test]
 	fn signing_string_is_method_route_body_hash_ts_nonce() {
 		let body = r#"{"region":"ams","mode":"primed","feeds":"both"}"#;
-		// sha256 of the body, pinned from php hash('sha256', ...) on vader 2026-12-16.
+		// sha256 of the body, pinned from php hash('sha256', ...) on our build host 2026-12-16.
 		let hash = "0cda5c7bd1f9d66a25cbbe9c0eadcbb0fabb535776ba8a1829a599d453018b47";
 		assert_eq!(signing_string("post", "/korona/v1/liaison/lease/start", body,
 			1_765_000_000, "00112233445566778899aabbccddeeff"),

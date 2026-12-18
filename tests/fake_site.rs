@@ -1,6 +1,6 @@
 // A fake koronasyndicate site on loopback. It checks the ?rest_route= value, the
 // X-Liaison-* headers and the signature with the same rule as
-// wp-mu/korona-liaison/lib.php, so a green run proves the client speaks the
+// site/korona-liaison/lib.php, so a green run proves the client speaks the
 // server's language, and the CLI runs against it end to end.
 
 use korona_liaison::client::now;
@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread::{self, JoinHandle};
 
-const BIN: &str = env!("CARGO_BIN_EXE_korona-liaison");
-// The real value: wp-mu/korona-liaison.php:16 KORONA_LIAISON_VERIFY_URL.
+const BIN: &str = env!("CARGO_BIN_EXE_syndicate-liaison");
+// The real value: site/korona-liaison.php:16 KORONA_LIAISON_VERIFY_URL.
 const VERIFY_URL: &str = "https://www.koronasyndicate.com/link/";
 const REGIONS: [&str; 3] = ["ams", "fra", "ny"];
 
@@ -134,13 +134,14 @@ fn route(method: &str, path: &str, headers: &[(String, String)], body: &str,
 			if want["mode"] == "paid" {
 				return deny(403, "A paid lease needs a Private seat. Prime this region, then buy it.");
 			}
-			(200, json!({"ok": true, "action": "start", "lease": {"id": 7,
+			(200, json!({"ok": true, "action": "start", "lease": {"id": "7",
 				"region": want["region"], "mode": want["mode"], "feeds": want["feeds"]}}).to_string())
 		}
 		"/korona/v1/liaison/lease/release" => (200, json!({"ok": true, "released": true}).to_string()),
 		"/korona/v1/liaison/me" => (200, json!({"ok": true,
-			"machine": {"id": 42, "label": "test box"},
-			"leases": [{"id": 7, "region": "ams", "mode": "primed", "feeds": "both"}]}).to_string()),
+			"machine": {"id": "42", "label": "test box"},
+			"leases": [{"id": "7", "region": "ams", "mode": "primed", "feeds": "both",
+				"started_at": "1765000000", "moved_from_machine": null}]}).to_string()),
 		"/korona/v1/liaison/status" => {
 			if !query.contains("region=ams") {
 				return deny(400, "Unknown region.");
@@ -204,7 +205,7 @@ fn prime_is_signed_and_a_refused_lease_exits_1() {
 	let dir = tmp("lease");
 	assert!(run(&dir, &site, &["login"]).status.success());
 	let primed = run(&dir, &site, &["prime", "ams"]);
-	assert_eq!(String::from_utf8_lossy(&primed.stdout), "Primed ams. Lease start.\n");
+	assert_eq!(String::from_utf8_lossy(&primed.stdout), "Primed ams. Lease start, id 7.\n");
 	let paid = run(&dir, &site, &["start", "ams"]);
 	assert_eq!(code(&paid), 1);
 	assert!(text(&paid).contains("A paid lease needs a Private seat."), "{}", text(&paid));
@@ -276,7 +277,7 @@ fn local_errors_exit_2_and_no_request_is_made() {
 	assert!(text(&got).contains("must start with https://"), "{}", text(&got));
 	let got = Command::new(BIN).args(["--state-dir", dir.to_str().unwrap()]).output().unwrap();
 	assert_eq!(code(&got), 2);
-	assert!(text(&got).contains("Usage: korona-liaison"), "{}", text(&got));
+	assert!(text(&got).contains("Usage: syndicate-liaison"), "{}", text(&got));
 	let (site, _keep) = fake(Flow::Approve);
 	let dir = tmp("usage2");
 	assert!(run(&dir, &site, &["login"]).status.success());

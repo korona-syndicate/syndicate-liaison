@@ -1,6 +1,6 @@
 // The report chain must be byte-identical to what the site computes. This proves the client's
 // canonical JSON, entry hash and chain links against the site's own code:
-// wp-mu/korona-liaison/lib.php (korona_liaison_canonical, korona_liaison_entry_hash,
+// site/korona-liaison/lib.php (korona_liaison_canonical, korona_liaison_entry_hash,
 // korona_liaison_chain_ok).
 
 use korona_liaison::report::Entry;
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn lib() -> String {
-	Path::new(env!("CARGO_MANIFEST_DIR")).join("../wp-mu/korona-liaison/lib.php")
+	Path::new(env!("CARGO_MANIFEST_DIR")).join("../site/korona-liaison/lib.php")
 		.to_string_lossy().into_owned()
 }
 

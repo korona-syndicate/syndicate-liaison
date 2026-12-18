@@ -1,6 +1,6 @@
 // Wire protocol v1 (MASTER-LIAISON.md 11). All integers little-endian, one UDP socket
 // on each side: the Liaison's and the region sender's Private socket. The DATA key must
-// equal korona_liaison_key in wp-mu/korona-liaison/lib.php:230; tests/php_key.rs proves
+// equal korona_liaison_key in site/korona-liaison/lib.php:230; tests/php_key.rs proves
 // it against PHP.
 
 use crate::sign::Machine;
@@ -110,6 +110,9 @@ impl hkdf::KeyType for Len32 {
 	}
 }
 
+// The protocol label keeps its first name: renaming it needs the sender
+// (quasar/src/private.rs) and the site (site/korona-liaison/lib.php) in the
+// same release. It is a wire contract, not the name of this program.
 // The DATA key, exactly korona_liaison_key (lib.php:230): HKDF-SHA256 over the 64 hex
 // characters of the master as ASCII text, empty salt, info
 // "korona-liaison|<seat>|<feed>|<period>", 32 bytes. ring zero-pads an empty HMAC key to

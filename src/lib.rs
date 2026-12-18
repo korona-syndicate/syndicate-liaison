@@ -2,6 +2,7 @@
 // loopback-safe HTTP transport. The server side it talks to is the Liaison
 // routes of www.koronasyndicate.com.
 
+pub mod check;
 pub mod client;
 pub mod daemon;
 pub mod egress;

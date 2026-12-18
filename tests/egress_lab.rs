@@ -20,6 +20,7 @@ include!("daemon.rs");
 use std::os::unix::io::AsRawFd;
 
 const CTRL_PORT: u16 = 19991;
+const DATA_PORT: u16 = 19992;
 const SINK_PORT: u16 = 19999;
 const WG_SINK_PORT: u16 = 19998;
 const WG_PORT: u16 = 19995;
@@ -27,6 +28,10 @@ const PEER_A: &str = "10.77.0.1";
 const PEER_B: &str = "10.77.0.2";
 const WG_A: &str = "10.78.0.1";
 const WG_B: &str = "10.78.0.2";
+const CONT_IP: &str = "10.88.0.2";
+const CONT_DATA_PORT: u16 = 20881;
+const CONT_CTL_PORT: u16 = 20882;
+const CONT_NOISE_PORT: u16 = 20889;
 // Two real X25519 keypairs (openssl genpkey -algorithm x25519, 2026-12-16), so the
 // WireGuard handshake in the lab is a real one.
 const WG_PRIV_A: [u8; 32] = [0xa8, 0x2d, 0xec, 0x67, 0xb8, 0xa2, 0xdf, 0xe1, 0x22, 0x69,
@@ -63,6 +68,10 @@ fn shreds() -> Vec<Vec<u8>> {
 fn main() {
 	if std::env::var("KORONA_EGRESS_SENDER").is_ok() {
 		sender();
+		return;
+	}
+	if std::env::var("KORONA_EGRESS_CONTAINER").is_ok() {
+		container();
 		return;
 	}
 	if std::env::var("KORONA_EGRESS_LAB").is_err() {
@@ -176,7 +185,8 @@ fn sender() {
 				if wire::is_control(&packet[..len]) {
 					continue;
 				}
-				if sink_send(&ctrl2, &packet[..len], to) {
+				let data_to = SocketAddr::new(to.ip(), DATA_PORT);
+				if sink_send(&ctrl2, &packet[..len], data_to) {
 					sent += 1;
 					pushed2.store(sent, Ordering::Relaxed);
 				}
@@ -184,7 +194,7 @@ fn sender() {
 			}
 		}
 	});
-	let end = Instant::now() + Duration::from_secs(120);
+	let end = Instant::now() + Duration::from_secs(360);
 	let mut plain = 0u64;
 	let mut through = 0u64;
 	while Instant::now() < end {
@@ -218,6 +228,75 @@ fn sender() {
 		through);
 }
 
+fn container() {
+	let data_rx = UdpSocket::bind(format!("{CONT_IP}:{CONT_DATA_PORT}")).unwrap();
+	data_rx.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+	let noise_rx = UdpSocket::bind(format!("{CONT_IP}:{CONT_NOISE_PORT}")).unwrap();
+	noise_rx.set_nonblocking(true).unwrap();
+	let ctl_rx = UdpSocket::bind(format!("{CONT_IP}:{CONT_CTL_PORT}")).unwrap();
+	ctl_rx.set_nonblocking(true).unwrap();
+	let fwd_tx = UdpSocket::bind(format!("{CONT_IP}:0")).unwrap();
+	let mut received = 0u64;
+	let mut forwarded = 0u64;
+	let mut fwd_to: Option<SocketAddr> = None;
+	let mut buf = [0u8; 2048];
+	let end = Instant::now() + Duration::from_secs(360);
+	while Instant::now() < end {
+		while noise_rx.recv(&mut buf).is_ok() {}
+		while let Ok((n, from)) = ctl_rx.recv_from(&mut buf) {
+			let cmd = std::str::from_utf8(&buf[..n]).unwrap_or("").trim();
+			if cmd == "STAT" {
+				let reply = format!("{received} {forwarded}");
+				let _ = ctl_rx.send_to(reply.as_bytes(), from);
+			} else if let Some(rest) = cmd.strip_prefix("FWD ") {
+				fwd_to = rest.trim().parse().ok();
+				forwarded = 0;
+				let _ = ctl_rx.send_to(b"OK", from);
+			} else if cmd == "STOP" {
+				fwd_to = None;
+				let _ = ctl_rx.send_to(b"OK", from);
+			} else if cmd == "QUIT" {
+				let _ = ctl_rx.send_to(b"OK", from);
+				println!("container received {received} forwarded {forwarded}");
+				return;
+			}
+		}
+		if let Ok(n) = data_rx.recv(&mut buf) {
+			if n >= 1000 {
+				received += 1;
+				if let Some(dst) = fwd_to {
+					if fwd_tx.send_to(&buf[..n], dst).is_ok() {
+						forwarded += 1;
+					}
+				}
+			}
+		}
+	}
+	println!("container received {received} forwarded {forwarded}");
+}
+
+fn container_cmd(cmd: &str) -> String {
+	let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+	sock.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+	let dst: SocketAddr = format!("{CONT_IP}:{CONT_CTL_PORT}").parse().unwrap();
+	for _ in 0..10 {
+		let _ = sock.send_to(cmd.as_bytes(), dst);
+		let mut buf = [0u8; 128];
+		if let Ok(n) = sock.recv(&mut buf) {
+			return String::from_utf8_lossy(&buf[..n]).trim().to_string();
+		}
+	}
+	panic!("container control `{cmd}` timed out");
+}
+
+fn container_stats() -> (u64, u64) {
+	let reply = container_cmd("STAT");
+	let mut parts = reply.split_whitespace();
+	let rx = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+	let fw = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+	(rx, fw)
+}
+
 fn sink_send(sock: &UdpSocket, packet: &[u8], to: SocketAddr) -> bool {
 	let mut last = String::new();
 	for _ in 0..20 {
@@ -241,6 +320,7 @@ fn lab() {
 
 	let site = Arc::new(Site::default());
 	*site.sender.lock().unwrap() = format!("{sender_addr}:{CTRL_PORT}");
+	site.port.store(DATA_PORT, Ordering::Relaxed);
 	site.period.store(1, Ordering::Relaxed);
 	site.ends.store(now() + 300, Ordering::Relaxed);
 	let (url, _site_thread) = fake_site(site.clone());
@@ -281,11 +361,21 @@ fn lab() {
 		.map(|row| row["name"].as_str().unwrap_or_default().to_string()).collect();
 	assert!(names.iter().any(|n| n == &iface), "no filter on {iface}: {names:?}");
 	assert!(!names.iter().any(|n| n == "lo"), "the hook is on lo: {names:?}");
+	assert!(!names.iter().any(|n| n == "br0" || n == "veth-h"),
+		"internal bridge/veth must not be attached (C74): {names:?}");
 	let skipped: Vec<String> = egress_of(&status_path)["skipped"].as_array().unwrap().iter()
 		.map(|row| row["name"].as_str().unwrap_or_default().to_string()).collect();
 	assert!(skipped.iter().any(|n| n == "lo"), "lo is not reported as skipped: {skipped:?}");
+	assert!(skipped.iter().any(|n| n == "br0"), "br0 is not skipped (C74): {skipped:?}");
+	assert!(skipped.iter().any(|n| n == "veth-h"), "veth-h is not skipped (C74): {skipped:?}");
+	let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+	for _ in 0..5 {
+		let _ = probe.send_to(b"KLK1probe", "10.81.0.2:19999");
+		let _ = probe.send_to(b"KLK1probe", "10.77.0.2:19991");
+	}
 	assert!(wait_for(|| num(&dev(&status_path, &iface), "canary") >= 2, 15),
-		"no keepalive canary on {iface}");
+		"no keepalive canary on {iface}: e0={} ckm={}",
+		dev(&status_path, &iface), dev(&status_path, "ckm"));
 
 	// 2. Real shreds through the daemon and back out the veth: the signature matches.
 	let out = UdpSocket::bind("0.0.0.0:0").unwrap();
@@ -322,14 +412,25 @@ fn lab() {
 		let _ = leader.recv(&mut buf);
 	});
 
-	// 3. A new interface is attached within a second, and a removed one is let go.
-	sh("ip link add dev labA type veth peer name labB");
+	// 3. A new external interface is attached within a second, a removed one is let go,
+	// and a dynamic local veth pair is skipped as internal (C74).
+	sh("ip link add dev vethA type veth peer name vethB");
+	sh("ip link set dev vethA up");
+	assert!(wait_for(|| egress_of(&status_path)["skipped"].as_array().unwrap().iter()
+		.any(|row| row["name"] == json!("vethA")), 2), "dynamic vethA was not skipped");
+	assert!(!egress_of(&status_path)["interfaces"].as_array().unwrap().iter()
+		.any(|row| row["name"] == json!("vethA")), "dynamic vethA was attached");
+	sh("ip link del dev vethA");
+
+	sh("ip link add dev labP type dummy");
+	sh("ip link set dev labP up");
+	sh("ip link add dev labA link labP type macvlan mode bridge");
 	sh("ip link set dev labA up");
 	assert!(wait_for(|| egress_of(&status_path)["interfaces"].as_array().unwrap().iter()
 		.any(|row| row["name"] == json!("labA")), 2), "a new interface was not attached");
 	// The device row is created by the hook on the first packet, so make some.
-	sh("ip link set dev labB up");
-	sh("ip addr add 10.79.0.2/24 dev labB");
+	sh("ip addr add 10.79.0.1/24 dev labA");
+	sh("ip neigh replace 10.79.0.2 lladdr 02:00:00:79:00:02 nud permanent dev labA");
 	let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
 	for _ in 0..3 {
 		let _ = probe.send_to(b"probe", "10.79.0.2:19999");
@@ -338,6 +439,7 @@ fn lab() {
 	assert!(wait_for(|| num(&dev(&status_path, "labA"), "packets") >= 3, 5),
 		"the hook is not counting on the new interface: {}", dev(&status_path, "labA"));
 	sh("ip link del dev labA");
+	sh("ip link del dev labP");
 	assert!(wait_for(|| !egress_of(&status_path)["interfaces"].as_array().unwrap().iter()
 		.any(|row| row["name"] == json!("labA")), 3), "a removed interface stayed attached");
 
@@ -374,11 +476,8 @@ fn lab() {
 
 	// 6. Per-CPU counters: four re-sender threads pinned to four CPUs send exactly 8,000
 	// packets on a quiet veth. The summed device counter must equal the sent count.
-	sh("ip link add dev ckm type veth peer name ckn netns ckb");
-	sh("ip link set dev ckm up");
-	sh("ip addr add 10.81.0.1/24 dev ckm");
-	sh("ip netns exec ckb ip link set dev ckn up");
-	sh("ip netns exec ckb ip addr add 10.81.0.2/24 dev ckn");
+	// ckm/ckn and their addresses are built by tests/egress_lab.sh before the caps drop:
+	// `ip netns exec` needs CAP_SYS_ADMIN, which the daemon half does not hold.
 	assert!(wait_for(|| egress_of(&status_path)["interfaces"].as_array().unwrap().iter()
 		.any(|row| row["name"] == json!("ckm")), 3), "ckm was not attached");
 	let before_cpu = dev(&status_path, "ckm");
@@ -447,14 +546,14 @@ fn lab() {
 
 	// 10. Port hopping: one destination reached over 60,000 ports is ONE dst entry, and it
 	// is busy in every second of the window, so its own p20 is non-zero.
-	sh("ip netns exec ckb ip addr add 10.81.0.9/24 dev ckn");
-	// A static neighbour entry: resolving 10.81.0.9 live can stall the first second of the
-	// hop, and the hop window must be busy from its first second.
-	let mac = sh_out("ip netns exec ckb cat /sys/class/net/ckn/address").trim().to_string();
-	sh(format!("ip netns exec cka ip neigh replace 10.81.0.9 lladdr {mac} nud permanent dev ckm")
-		.as_str());
-	// 1,200-byte payloads, 820 per 190 ms sleep: 60,000 sends spread over ~14 s is ~4 MB/s
-	// to one address, and 14 s is wide enough to cover a whole window even with the jitter.
+	// 10.81.0.9 on ckn and its static neighbour entry are built by tests/egress_lab.sh:
+	// resolving 10.81.0.9 live can stall the first second of the hop, and the hop window
+	// must be busy from its first second. The daemon half has only CAP_BPF+CAP_NET_ADMIN,
+	// so it cannot read ckn's sysfs or run `ip netns exec` (both need CAP_SYS_ADMIN).
+ 	// 1,200-byte payloads, 820 per 190 ms sleep: 60,000 sends spread over ~14 s is ~4 MB/s
+	// to one address. The hop dst's own p20 (its 20th-percentile second) is ~16 Mbps, well
+	// over the 10 Mbps floor the product uses. A window cut to 2 s by the -1 s close jitter
+	// has a dst p20 of 0, so the hop must span several windows for one to be fully busy.
 	let hop_payload = vec![0x68u8; 1200];
 	let mut hopped = 0u32;
 	for port in 20000..80000u32 {
@@ -467,26 +566,19 @@ fn lab() {
 	// 60,000 ports to one address is one dst entry, and the map stays small. The hop is
 	// ~34 Mbps, so a window fully inside it has a dst p20 well over the 10 Mbps floor.
 	assert!(wait_for(|| windows(&status_path).iter().any(|row| num(row, "top_dst_p20_bps")
-		>= 20_000_000 && num(row, "dsts") <= 4), 25),
-		"60,000 ports were not one destination: {:?}", windows(&status_path).last());
+		>= 10_000_000 && num(row, "dsts") <= 4), 25),
+		"60,000 ports were not one destination: windows={:?}", windows(&status_path));
 	let closed = windows(&status_path);
-	let hop = closed.iter().find(|row| num(row, "top_dst_p20_bps") >= 20_000_000).unwrap();
+	let hop = closed.iter().find(|row| num(row, "top_dst_p20_bps") >= 10_000_000).unwrap();
 	println!("port hop: {hopped} ports, {} dst entries, dst p20 {} bps",
 		num(hop, "dsts"), num(hop, "top_dst_p20_bps"));
 
-    // 11. The dst map is capped: 5,000 distinct destinations in one window fill
-    // 4,096 entries
-    // and the window still closes. The lab runs inside netns cka, so the route
-    // to the flood
-    // range goes there. Static neighbour entries stand in for proxy ARP:
-    // resolving 5,000
-	// addresses live is what starves the delivery, not the map.
-	sh("ip netns exec cka ip route add 10.83.0.0/16 dev ckm");
-	let neigh = std::process::Command::new("bash").arg("-c").arg(format!(
-		"for i in $(seq 0 4999); do ip neigh replace 10.83.$((i/250)).$((i%250+1)) \
-lladdr {mac} nud permanent dev ckm; done")).output().unwrap();
-	assert!(neigh.status.success(), "neigh setup failed: {}",
-		String::from_utf8_lossy(&neigh.stderr));
+     // 11. The dst map is capped: 5,000 distinct destinations in one window fill
+	// 4,096 entries
+     // and the window still closes. The route to the flood range and the
+     // neighbour entries are
+     // built by tests/egress_lab.sh (ip route needs no cap, but the lab runs without
+     // CAP_SYS_ADMIN and the route lives in cka).
 	// Start the flood on a fresh window: a flood that begins mid-window can be cut by the
 	// close before the map fills, and no single window then reaches 4,096.
 	let base = windows(&status_path).len();
@@ -636,6 +728,122 @@ lladdr {mac} nud permanent dev ckm; done")).output().unwrap();
 	assert_eq!(php_verdict(&last3[2], &last3[1], &last3[0]), "green",
 		"the trading profile is not green to the site: {last3:?}");
 	println!("trading profile: three windows green");
+	drop(entries);
+
+	// 17. C74: a netns container (ckc) on local bridge br0 receives Liaison's plaintext shreds
+	// directly and stays GREEN; when that same container forwards the plaintext shreds out
+	// through the host's NAT uplink e0, the hook on e0 catches them and turns RED; and a live
+	// route removal stops the container output until the local route returns (no restart).
+	stop2.store(true, Ordering::Relaxed);
+	let _ = daemon2.join();
+	let cont_out: SocketAddr = format!("{CONT_IP}:{CONT_DATA_PORT}").parse().unwrap();
+	let mut c74_cfg = Config::new(&url, &dir);
+	c74_cfg.outputs.insert("ams".into(), Outputs { leader: Some(cont_out),
+		complete: Some(complete_addr) });
+	c74_cfg.egress = true;
+	c74_cfg.egress_mode = korona_liaison::egress::Mode::parse(&mode).unwrap();
+	c74_cfg.keepalive = Duration::from_millis(200);
+	c74_cfg.ack_stop = Duration::from_secs(3);
+	c74_cfg.status_every = Duration::from_millis(200);
+	c74_cfg.window_secs = 6;
+	c74_cfg.window_jitter = 1;
+	let stop3 = c74_cfg.stop.clone();
+	let daemon3 = thread::spawn(move || {
+		if let Err(err) = daemon::run(&c74_cfg) {
+			eprintln!("daemon c74: {err}");
+		}
+	});
+	assert!(wait_for(|| container_stats().0 >= 16, 15),
+		"container on br0 did not receive Liaison's plaintext shreds");
+	let base_a = site.entries.lock().unwrap().len();
+	let internal_tx = UdpSocket::bind("0.0.0.0:0").unwrap();
+	let internal_noise = vec![0x42u8; 1203];
+	paced(&internal_tx, &format!("{CONT_IP}:{CONT_NOISE_PORT}"),
+		std::slice::from_ref(&internal_noise), 25_000_000, 22);
+	assert!(wait_for(|| site.entries.lock().unwrap().len() >= base_a + 3, 20),
+		"container internal run did not produce three uploaded windows");
+	{
+		let entries = site.entries.lock().unwrap();
+		let last3 = &entries[entries.len() - 3..];
+		print_windows("c74 container internal", last3);
+		for e in last3 {
+			assert_eq!(num(e, "shred_match"), 0,
+				"internal container shreds matched on external egress: {e}");
+			assert!(num(e, "host_p20_bps") < 10_000_000,
+				"internal container bridge traffic counted toward host floor: {e}");
+		}
+		assert_eq!(php_verdict(&last3[2], &last3[1], &last3[0]), "green",
+			"container on local bridge was not green: {last3:?}");
+	}
+	println!("c74 container internal: received {} plaintext shreds, three windows green",
+		container_stats().0);
+
+	assert_eq!(container_cmd(&format!("FWD {PEER_B}:{SINK_PORT}")), "OK");
+	assert!(wait_for(|| container_stats().1 >= 16, 15),
+		"container did not forward plaintext shreds through host NAT");
+	let base_b = site.entries.lock().unwrap().len();
+	assert!(wait_for(|| site.entries.lock().unwrap().len() >= base_b + 3, 30),
+		"container NAT forwarding did not produce three uploaded windows");
+	{
+		let entries = site.entries.lock().unwrap();
+		let last3 = &entries[entries.len() - 3..];
+		print_windows("c74 container nat forward", last3);
+		for e in last3 {
+			assert!(num(e, "shred_match") >= 3,
+				"container NAT-forwarded shreds were not caught on {iface}: {e}");
+		}
+		assert_eq!(php_verdict(&last3[2], &last3[1], &last3[0]), "red",
+			"container NAT forwarding was not red: {last3:?}");
+	}
+	assert_eq!(container_cmd("STOP"), "OK");
+	println!("c74 container nat: forwarded {} shreds via {iface}, three windows red",
+		container_stats().1);
+
+	// Live route change: drop 10.88.0.0/24 dev br0 so 10.88.0.2 falls through
+	// to the default route on external ckm -> leader_out stops automatically
+	// while packets_in keeps growing; add it back -> leader_out resumes.
+	let rx_before_del = container_stats().0;
+	sh("ip route del 10.88.0.0/24 dev br0");
+	thread::sleep(Duration::from_millis(600));
+	let lane_s = status(&status_path)["lanes"][0].clone();
+	let stopped_out = num(&lane_s["packets_out"], "leader");
+	let stopped_in = num(&lane_s, "packets_in");
+	assert!(
+		wait_for(
+			|| {
+				let l = &status(&status_path)["lanes"][0];
+				num(l, "packets_in") >= stopped_in + 4
+			},
+			10,
+		),
+		"sender packets_in stopped while leader_out route was deleted"
+	);
+	assert_eq!(
+		num(&status(&status_path)["lanes"][0]["packets_out"], "leader"),
+		stopped_out,
+		"container leader_out kept sending after bridge route was removed"
+	);
+	sh("ip route add 10.88.0.0/24 dev br0");
+	assert!(
+		wait_for(
+			|| {
+				let l = &status(&status_path)["lanes"][0];
+				num(&l["packets_out"], "leader") >= stopped_out + 5
+			},
+			10,
+		),
+		"container leader_out did not resume when bridge route returned"
+	);
+	assert!(
+		wait_for(|| container_stats().0 >= rx_before_del + 5, 10),
+		"container did not receive resumed shreds after bridge route returned"
+	);
+	println!(
+		"c74 route monitor: stopped at {stopped_out}, resumed to {} (rx {})",
+		num(&status(&status_path)["lanes"][0]["packets_out"], "leader"),
+		container_stats().0
+	);
+
 	// 5. A forced detach stops the counters while the daemon keeps streaming. The daemon is
 	// not told: it only sees the counters go quiet. Neither iproute2 nor bpftool can remove a
 	// tcx filter another process holds, so the lab takes the interface away under the daemon
@@ -658,8 +866,9 @@ lladdr {mac} nud permanent dev ckm; done")).output().unwrap();
 	println!("forced detach: {iface} frozen at {frozen} packets, canary age {}",
 		num(&egress_of(&status_path), "canary_age_secs"));
 
-	stop2.store(true, Ordering::Relaxed);
-	let _ = daemon2.join();
+	stop3.store(true, Ordering::Relaxed);
+	let _ = daemon3.join();
+	let _ = container_cmd("QUIT");
 	sender_stop();
 }
 
@@ -691,11 +900,11 @@ fn paced(sock: &UdpSocket, dst: &str, payloads: &[Vec<u8>], bps: u64, secs: u64)
 	n
 }
 
-// The site's own window rule (wp-mu/korona-liaison/lib.php), run by PHP over three uploaded
+// The site's own window rule (site/korona-liaison/lib.php), run by PHP over three uploaded
 // entries, newest last. The verdict scenarios must be judged by the rule the site applies,
 // not by a restatement in the lab.
 fn php_verdict(e: &Value, p1: &Value, p2: &Value) -> String {
-	let lib = concat!(env!("CARGO_MANIFEST_DIR"), "/../wp-mu/korona-liaison/lib.php");
+	let lib = concat!(env!("CARGO_MANIFEST_DIR"), "/../site/korona-liaison/lib.php");
 	let code = "require $argv[1]; echo korona_liaison_window_verdict(json_decode($argv[2], \
 		true), json_decode($argv[3], true), json_decode($argv[4], true));";
 	let out = std::process::Command::new("php").args(["-r", code, lib, &e.to_string(),

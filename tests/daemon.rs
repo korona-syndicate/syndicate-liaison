@@ -23,7 +23,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 // RFC 8032 TEST 1 seed, the same one tests/php_cross.rs:10 pins.
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
 // The master secret the site holds for this machine. 64 hex chars, as korona_liaison_master
-// stores it (wp-mu/korona-liaison.php).
+// stores it (site/korona-liaison.php).
 const MASTER: &str = "ab";
 const SEAT: u64 = 7;
 const MACHINE_ID: i64 = 42;
@@ -71,6 +71,9 @@ struct Site {
 	// The site offers the next period's keys only in the last this-many seconds of a period
 	// (R6, KORONA_LIAISON_NEXT_KEY_WINDOW, 60 s). 0 turns the window rule off.
 	next_window: AtomicI64,
+	// When > 0, /keys advances period by 1 and sets ends = now() + lazy_roll once now() >= ends
+	// (korona_liaison_period_next in site/korona-liaison/lib.php:371).
+	lazy_roll: AtomicI64,
 	key_calls: AtomicU64,
     // The report chain as the site holds it (R5): the hash of the last entry
     // stored for this
@@ -85,6 +88,15 @@ struct Site {
 	// The entries the site stored, in order, as it received them. The egress lab runs the
 	// site's own verdict rule over these (korona_liaison_window_verdict).
 	entries: Mutex<Vec<Value>>,
+	// The lease mode the site's /me answers: "" means paid. A primed lease runs the lane
+	// without the sender path (bug 3), and an empty sender must not stop it (the owner:
+	// "should not have to enter IP to start liaison").
+	mode: Mutex<String>,
+	port: AtomicU16,
+	feeds: Mutex<String>,
+	key_bodies: Mutex<Vec<Value>>,
+	report_bodies: Mutex<Vec<Value>>,
+	next_check: Mutex<Option<Value>>,
 }
 
 fn fake_site(site: Arc<Site>) -> (String, JoinHandle<()>) {
@@ -150,7 +162,13 @@ fn keys_for(period: u32) -> Value {
 		"complete": b64(&wire::key_bytes(&master(), SEAT, "complete", period))})
 }
 
-// The site's intake check (korona-liaison.php:261, korona_liaison_chain_ok):
+// The lease mode the fake site's /me answers. "" is paid, the default.
+fn mode_of(site: &Site) -> String {
+	let mode = site.mode.lock().unwrap().clone();
+	if mode.is_empty() { "paid".to_string() } else { mode }
+}
+
+// The site's intake check (site/korona-liaison.php:261, korona_liaison_chain_ok):
 // the entry must
 // hash to what it claims and link to the last hash stored. A replay is refused
 // with the
@@ -184,35 +202,59 @@ fn route(method: &str, url: &str, headers: &[(String, String)], body: &str,
 		return (401, json!({"ok": false, "error": "bad signature"}).to_string());
 	}
 	match path {
-		"/korona/v1/liaison/me" => (200, json!({"ok": true, "machine": {"id": MACHINE_ID},
-			"leases": [{"id": SEAT, "region": "ams", "mode": "paid", "feeds": "both",
-				"sender": site.sender.lock().unwrap().clone()}]}).to_string()),
+		// The real shape of the site's /me (korona_liaison_me): $wpdb rows, so every id is a
+		// string, and each lease carries its region's sender and single saved dst port.
+		"/korona/v1/liaison/me" => {
+			let port = site.port.load(Ordering::Relaxed);
+			let feeds = {
+				let f = site.feeds.lock().unwrap().clone();
+				if f.is_empty() { "both".to_string() } else { f }
+			};
+			(200, json!({"ok": true,
+				"machine": {"id": MACHINE_ID.to_string()},
+				"leases": [{"id": SEAT.to_string(), "region": "ams",
+					"mode": mode_of(site), "feeds": feeds,
+					"started_at": (now() - 60).to_string(),
+					"moved_from_machine": null,
+					"sender": site.sender.lock().unwrap().clone(),
+					"port": port}]}).to_string())
+		}
 		"/korona/v1/liaison/keys" => {
 			site.key_calls.fetch_add(1, Ordering::Relaxed);
             // R6: a keys request may carry the latest signed check, and the
             // site takes it in
 			// the same call.
 			let body: Value = serde_json::from_str(body).unwrap_or(json!({}));
+			site.key_bodies.lock().unwrap().push(body.clone());
 			if let Some(entry) = body.get("report") {
 				site.report_in_keys.fetch_add(1, Ordering::Relaxed);
 				intake(site, entry);
 			}
+			let roll = site.lazy_roll.load(Ordering::Relaxed);
+			if roll > 0 && now() >= site.ends.load(Ordering::Relaxed) {
+				site.period.fetch_add(1, Ordering::Relaxed);
+				site.ends.store(now() + roll, Ordering::Relaxed);
+			}
 			let period = site.period.load(Ordering::Relaxed) as u32;
-			let mut answer = json!({"ok": true, "seat": SEAT, "period": period,
-				"period_ends": site.ends.load(Ordering::Relaxed), "keys": keys_for(period)});
-			let window = site.next_window.load(Ordering::Relaxed);
 			let ends = site.ends.load(Ordering::Relaxed);
+			let mut answer = json!({"ok": true, "seat": SEAT, "period": period,
+				"period_ends": ends, "keys": keys_for(period)});
+			let window = site.next_window.load(Ordering::Relaxed);
 			if site.offer_next.load(Ordering::Relaxed) && (window == 0 || now() >= ends - window) {
 				answer["next_period"] = json!(period + 1);
 				answer["next_keys"] = json!(keys_for(period + 1));
+			}
+			if let Some(chk) = site.next_check.lock().unwrap().clone() {
+				answer["check"] = chk;
 			}
 			(200, answer.to_string())
 		}
 		"/korona/v1/liaison/report" => {
 			site.report_calls.fetch_add(1, Ordering::Relaxed);
 			let body: Value = serde_json::from_str(body).unwrap_or(json!({}));
+			site.report_bodies.lock().unwrap().push(body.clone());
             // The report route takes {region, mode, entry}
-            // (korona-liaison.php:957).
+            // (site/korona-liaison.php:957).
 			match body.get("entry") {
 				Some(entry) => intake(site, entry),
 				None => (400, json!({"ok": false, "error": "no entry"}).to_string()),
@@ -241,7 +283,11 @@ fn counter() -> Arc<AtomicU64> {
 }
 
 fn fake_sender() -> Sender {
-	let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+	fake_sender_at("127.0.0.1:0")
+}
+
+fn fake_sender_at(bind: &str) -> Sender {
+	let sock = UdpSocket::bind(bind).unwrap();
 	sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
 	let addr = sock.local_addr().unwrap();
 	let (peer, hellos, cookies, keepalives, bad_sig, quiet, stop) =
@@ -252,6 +298,15 @@ fn fake_sender() -> Sender {
 	thread::spawn(move || listen(talker.0, talker.1, talker.2, talker.3, talker.4, talker.5,
 		talker.6, talker.7));
 	Sender { sock, addr, peer, hellos, cookies, keepalives, bad_sig, quiet, stop }
+}
+
+fn free_port(v6: bool) -> u16 {
+	let addr = if v6 {
+		SocketAddr::from(([0u16; 8], 0))
+	} else {
+		SocketAddr::from(([0, 0, 0, 0], 0))
+	};
+	UdpSocket::bind(addr).unwrap().local_addr().unwrap().port()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,7 +352,11 @@ fn send_ack(sock: &UdpSocket, to: SocketAddr, from: &[u8]) {
 }
 
 fn output() -> (UdpSocket, SocketAddr) {
-	let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+	output_at("127.0.0.1:0")
+}
+
+fn output_at(bind: &str) -> (UdpSocket, SocketAddr) {
+	let sock = UdpSocket::bind(bind).unwrap();
 	let addr = sock.local_addr().unwrap();
 	(sock, addr)
 }
@@ -305,8 +364,9 @@ fn output() -> (UdpSocket, SocketAddr) {
 struct Rig {
 	site: Arc<Site>,
 	sender: Sender,
-	leader: UdpSocket,
-	complete: UdpSocket,
+	// The output listeners, when this rig has them: Rig::unbound leaves the ports empty.
+	leader: Option<UdpSocket>,
+	complete: Option<UdpSocket>,
 	cfg: Config,
 	_site: JoinHandle<()>,
 	daemon: Option<JoinHandle<()>>,
@@ -314,18 +374,39 @@ struct Rig {
 
 impl Rig {
 	fn new(tag: &str) -> Self {
+		Self::build(tag, true)
+	}
+
+	// A rig whose output ports have no listener: the sockets are allocated, their addresses
+	// recorded in the config, then dropped, so the daemon sends into empty ports.
+	fn unbound(tag: &str) -> Self {
+		Self::build(tag, false)
+	}
+
+	fn build(tag: &str, bound: bool) -> Self {
+		Self::build_family(tag, bound, false)
+	}
+
+	fn build_family(tag: &str, bound: bool, v6: bool) -> Self {
 		let dir = dir(tag);
-		let sender = fake_sender();
+		let sender = if v6 { fake_sender_at("[::1]:0") } else { fake_sender() };
 		let site = Arc::new(Site::default());
 		*site.sender.lock().unwrap() = sender.addr.to_string();
+		site.port.store(free_port(v6), Ordering::Relaxed);
 		site.period.store(1, Ordering::Relaxed);
 		site.ends.store(now() + 300, Ordering::Relaxed);
 		let (url, site_thread) = fake_site(site.clone());
 		let key = machine();
 		state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
 			pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
-		let (leader, leader_addr) = output();
-		let (complete, complete_addr) = output();
+		let (leader, leader_addr) = if v6 { output_at("[::1]:0") } else { output() };
+		let (complete, complete_addr) = if v6 { output_at("[::1]:0") } else { output() };
+		// Dropping the sockets leaves both output ports with no listener.
+		let (leader, complete) = if bound {
+			(Some(leader), Some(complete))
+		} else {
+			(None, None)
+		};
 		let mut cfg = Config::new(&url, &dir);
 		cfg.outputs.insert("ams".into(), Outputs { leader: Some(leader_addr),
 			complete: Some(complete_addr) });
@@ -333,7 +414,8 @@ impl Rig {
 		cfg.allow_loopback_sender = true;
 		cfg.keepalive = Duration::from_millis(200);
 		cfg.ack_stop = Duration::from_secs(2);
-		cfg.status_every = Duration::from_millis(200);
+		cfg.status_every = Duration::from_millis(100);
+		cfg.me_every = Duration::from_millis(100);
 		Self { site, sender, leader, complete, cfg, _site: site_thread, daemon: None }
 	}
 
@@ -363,6 +445,10 @@ impl Rig {
 			"no key fetch");
 		assert!(self.wait_for(|| self.lane()["key_period"].as_u64() == Some(1), 8),
 			"the daemon has no keys yet");
+		let want = self.site.port.load(Ordering::Relaxed);
+		assert!(self.wait_for(|| {
+			self.lane()["port"].as_u64() == Some(want as u64)
+		}, 8), "the daemon did not bind its DATA port: {}", self.lane());
 	}
 
 	// The status file is a snapshot written every status_every, so poll it, never read once.
@@ -387,6 +473,17 @@ impl Rig {
 		false
 	}
 
+	// The rig's own listener for a feed's plaintext (0 leader, 1 complete).
+	fn out(&self, feed: usize) -> &UdpSocket {
+		[&self.leader, &self.complete][feed].as_ref().unwrap()
+	}
+
+	// The port the daemon writes this feed's plaintext to.
+	fn out_addr(&self, feed: usize) -> SocketAddr {
+		let want = self.cfg.outputs["ams"];
+		[want.leader, want.complete][feed].unwrap()
+	}
+
 	// The sender learns the Liaison's address from the HELLO it answers.
 	fn peer(&self) -> SocketAddr {
 		assert!(self.wait_for(|| self.sender.peer.lock().unwrap().is_some(), 8),
@@ -394,18 +491,28 @@ impl Rig {
 		self.sender.peer.lock().unwrap().unwrap()
 	}
 
+	fn data_dst(&self) -> SocketAddr {
+		let peer = self.peer();
+		let port = self.site.port.load(Ordering::Relaxed);
+		SocketAddr::new(peer.ip(), port)
+	}
+
 	fn send_data(&self, period: u32, feed: &str, seq: u64, shred: &[u8]) {
 		self.send_data_with(&master(), period, feed, seq, shred);
 	}
 
 	fn send_data_with(&self, master: &str, period: u32, feed: &str, seq: u64, shred: &[u8]) {
-		let peer = self.peer();
+		let dst = self.data_dst();
 		let key = wire::key_of(&wire::key_bytes(master, SEAT, feed, period));
-		let head = Header { period, feed: if feed == "leader" { wire::LEADER } else { wire::COMPLETE },
-			boot_salt: BOOT, seq };
+		let head = Header {
+			period,
+			feed: if feed == "leader" { wire::LEADER } else { wire::COMPLETE },
+			boot_salt: BOOT,
+			seq,
+		};
 		let mut packet = Vec::new();
 		let len = wire::seal(&key, &head, shred, &mut packet).expect("seal");
-		self.sender.sock.send_to(&packet[..len], peer).expect("send");
+		self.sender.sock.send_to(&packet[..len], dst).expect("send");
 	}
 
 	fn read(&self, sock: &UdpSocket, timeout: Duration) -> Option<Vec<u8>> {
@@ -482,8 +589,8 @@ fn data_is_decrypted_and_written_to_the_local_output() {
 	rig.handshake();
 	rig.send_data(1, "leader", 1, &shred(1232));
 	rig.send_data(1, "complete", 1, &shred(900));
-	assert_eq!(rig.got(&rig.leader).unwrap(), shred(1232));
-	assert_eq!(rig.got(&rig.complete).unwrap(), shred(900));
+	assert_eq!(rig.got(rig.out(0)).unwrap(), shred(1232));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(900));
 	assert!(rig.lane_is("packets_out.leader", 1));
 	assert!(rig.lane_is("packets_out.complete", 1));
 	let lane = rig.lane();
@@ -495,13 +602,46 @@ fn data_is_decrypted_and_written_to_the_local_output() {
 	rig.stop();
 }
 
+// The regression: with no local reader bound to leader_out and complete_out, a connected
+// output socket took the ICMP port-unreachable back into its own error state, so every other
+// send failed, and the failed send was counted as dropped.bad_tag, a decrypt failure it was not.
+#[test]
+fn an_unbound_output_port_sends_and_never_counts_bad_tag() {
+	let mut rig = Rig::unbound("unbound");
+	rig.run();
+	rig.handshake();
+	for seq in 1..=6 {
+		rig.send_data(1, "leader", seq, &shred(1232));
+		rig.send_data(1, "complete", seq, &shred(900));
+	}
+	assert!(rig.lane_is("packets_in", 12), "the daemon did not take every packet");
+	let lane = rig.lane();
+	assert_eq!(lane["dropped"]["bad_tag"], 0, "{lane}");
+	assert_eq!(lane["dropped"]["send"], 0, "{lane}");
+	assert_eq!(lane["packets_out"]["leader"], 6, "{lane}");
+	assert_eq!(lane["packets_out"]["complete"], 6, "{lane}");
+	// Bind a reader on each port: the next packets arrive at once, with no stale socket error.
+	let leader = UdpSocket::bind(rig.out_addr(0)).unwrap();
+	let complete = UdpSocket::bind(rig.out_addr(1)).unwrap();
+	rig.send_data(1, "leader", 7, &shred(1232));
+	rig.send_data(1, "complete", 7, &shred(900));
+	assert_eq!(rig.read(&leader, Duration::from_secs(5)).unwrap(), shred(1232));
+	assert_eq!(rig.read(&complete, Duration::from_secs(5)).unwrap(), shred(900));
+	assert!(rig.lane_is("packets_out.leader", 7), "the leader packet after binding was not sent");
+	assert!(rig.lane_is("packets_out.complete", 7), "the complete packet after binding was not sent");
+	let lane = rig.lane();
+	assert_eq!(lane["dropped"]["bad_tag"], 0, "{lane}");
+	assert_eq!(lane["dropped"]["send"], 0, "{lane}");
+	rig.stop();
+}
+
 #[test]
 fn a_packet_from_another_master_is_dropped_as_bad_tag() {
 	let mut rig = Rig::new("badtag");
 	rig.run();
 	rig.handshake();
 	rig.send_data_with(&"cd".repeat(32), 1, "leader", 1, &shred(100));
-	assert!(rig.nothing(&rig.leader), "a packet that does not authenticate must not be written");
+	assert!(rig.nothing(rig.out(0)), "a packet that does not authenticate must not be written");
 	assert!(rig.lane_is("dropped.bad_tag", 1), "the bad tag was not counted");
 	let lane = rig.lane();
 	assert_eq!(lane["dropped"]["bad_tag"], 1);
@@ -514,14 +654,14 @@ fn a_tampered_packet_is_dropped_as_bad_tag() {
 	let mut rig = Rig::new("tamper");
 	rig.run();
 	rig.handshake();
-	let peer = rig.peer();
+	let dst = rig.data_dst();
 	let key = wire::key_of(&wire::key_bytes(&master(), SEAT, "leader", 1));
 	let head = Header { period: 1, feed: wire::LEADER, boot_salt: BOOT, seq: 2 };
 	let mut packet = Vec::new();
 	let len = wire::seal(&key, &head, &shred(100), &mut packet).unwrap();
 	packet[wire::HEADER_LEN] ^= 1;
-	rig.sender.sock.send_to(&packet[..len], peer).unwrap();
-	assert!(rig.nothing(&rig.leader));
+	rig.sender.sock.send_to(&packet[..len], dst).unwrap();
+	assert!(rig.nothing(rig.out(0)));
 	assert!(rig.lane_is("dropped.bad_tag", 1), "the tampered packet was not counted");
 	rig.stop();
 }
@@ -537,7 +677,7 @@ fn an_unknown_key_period_asks_the_site_for_the_keys_again() {
 	// 11: one fetch for it, and never more than one a second.
 	assert!(rig.wait_for(|| rig.site.key_calls.load(Ordering::Relaxed) > before, 8),
 		"an unknown key period must trigger one key fetch");
-	assert!(rig.nothing(&rig.leader));
+	assert!(rig.nothing(rig.out(0)));
 	rig.stop();
 }
 
@@ -549,7 +689,7 @@ fn the_next_periods_keys_are_accepted_before_the_period_ends() {
 	rig.handshake();
 	let calls = rig.site.key_calls.load(Ordering::Relaxed);
 	rig.send_data(2, "leader", 1, &shred(100));
-	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100),
+	assert_eq!(rig.got(rig.out(0)).unwrap(), shred(100),
 		"the next period's keys must be held before the current period ends");
 	assert_eq!(rig.site.key_calls.load(Ordering::Relaxed), calls,
 		"accepting the next period must not need another fetch");
@@ -564,7 +704,7 @@ fn the_feed_moves_on_when_the_period_ends() {
 	rig.run();
 	rig.handshake();
 	rig.send_data(1, "leader", 1, &shred(100));
-	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100));
+	assert_eq!(rig.got(rig.out(0)).unwrap(), shred(100));
 	// The site moves to period 2 while the daemon's copy of period 1 runs out.
 	rig.site.period.store(2, Ordering::Relaxed);
 	rig.site.ends.store(now() + 300, Ordering::Relaxed);
@@ -572,7 +712,7 @@ fn the_feed_moves_on_when_the_period_ends() {
 		"an ended period must trigger a fetch");
 	assert!(rig.wait_for(|| rig.lane()["key_period"].as_u64() == Some(2), 8));
 	rig.send_data(2, "leader", 1, &shred(200));
-	assert_eq!(rig.got(&rig.leader).unwrap(), shred(200));
+	assert_eq!(rig.got(rig.out(0)).unwrap(), shred(200));
 	rig.stop();
 }
 
@@ -595,7 +735,7 @@ fn the_new_periods_first_packets_open_at_the_rollover() {
 	assert_eq!(rig.lane()["key_period"].as_u64(), Some(1));
 	assert_eq!(rig.lane()["dropped"]["unknown_period"], 0);
 	rig.send_data(1, "leader", 1, &shred(100));
-	assert_eq!(rig.got(&rig.leader).unwrap(), shred(100), "period 1 must open");
+	assert_eq!(rig.got(rig.out(0)).unwrap(), shred(100), "period 1 must open");
 	// The sender moves to period 2 exactly when period 1 ends, and sends its first 8 shreds.
 	let ends = rig.site.ends.load(Ordering::Relaxed);
 	while now() < ends {
@@ -607,7 +747,7 @@ fn the_new_periods_first_packets_open_at_the_rollover() {
 		rig.send_data(2, "leader", seq, &shred(100));
 	}
 	for seq in 1..=8 {
-		let got = rig.got(&rig.leader);
+		let got = rig.got(rig.out(0));
 		assert!(got == Some(shred(100)),
 			"the new period's shred {seq} never arrived decrypted: {got:?}");
 	}
@@ -634,10 +774,11 @@ fn a_sender_that_stops_acking_is_re_helloed() {
 fn a_short_packet_is_counted_and_dropped() {
 	let mut rig = Rig::new("short");
 	rig.run();
-	let peer = rig.peer();
-	rig.sender.sock.send_to(b"KLZ1junk", peer).unwrap();
+	rig.handshake();
+	let dst = rig.data_dst();
+	rig.sender.sock.send_to(b"KLZ1junk", dst).unwrap();
 	assert!(rig.wait_for(|| rig.lane()["dropped"]["short"].as_u64().unwrap_or(0) >= 1, 8));
-	assert!(rig.nothing(&rig.leader));
+	assert!(rig.nothing(rig.out(0)));
 	rig.stop();
 }
 
@@ -667,7 +808,7 @@ fn a_burst_of_shreds_costs_under_200_microseconds_each() {
 			rig.send_data(1, "leader", seq as u64, &body);
 		}
 		for _ in 0..chunk {
-			assert_eq!(rig.got(&rig.leader).unwrap(), body, "packet {sent}");
+			assert_eq!(rig.got(rig.out(0)).unwrap(), body, "packet {sent}");
 		}
 	}
 	let per = start.elapsed().as_micros() as usize / total;
@@ -679,7 +820,7 @@ fn a_burst_of_shreds_costs_under_200_microseconds_each() {
 }
 
 fn cli(site: &str, dir: &PathBuf, extra: &[&str]) -> (i32, String) {
-	let exe = env!("CARGO_BIN_EXE_korona-liaison");
+	let exe = env!("CARGO_BIN_EXE_syndicate-liaison");
 	let out = std::process::Command::new(exe).arg("run").arg("--site").arg(site)
 		.arg("--state-dir").arg(dir).args(extra).output().unwrap();
 	(out.status.code().unwrap_or(-1),
@@ -731,10 +872,34 @@ fn an_output_that_is_not_local_is_refused() {
 	let key = machine();
 	state::save(&dir, &MachineState { site: url.clone(), seed: key.seed_b64(),
 		pubkey: key.pubkey_b64(), machine_id: Some(MACHINE_ID) }).unwrap();
-	let (code, text) = cli(&url, &dir, &["--allow-loopback-sender", "--leader-out",
-		"10.0.0.1:20705", "--complete-out", "127.0.0.1:20706"]);
+	// Isolate from any /etc default: an empty config so --leader-out is the only out.
+	let path = dir.join("liaison.toml");
+	fs::write(&path, "").unwrap();
+	let (code, text) = cli(&url, &dir, &["--config", path.to_str().unwrap(),
+		"--allow-loopback-sender", "--leader-out", "10.0.0.1:20705",
+		"--complete-out", "127.0.0.1:20706"]);
 	assert_eq!(code, 2);
 	assert!(text.contains("is not local"), "{text}");
+}
+
+#[test]
+fn an_own_host_address_output_is_accepted_and_delivers_plaintext() {
+	let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+	let own_ip = if probe.connect("192.0.2.1:80").is_ok() {
+		probe.local_addr().unwrap().ip()
+	} else {
+		"127.0.0.2".parse().unwrap()
+	};
+	let rx = UdpSocket::bind(SocketAddr::new(own_ip, 0)).unwrap();
+	let dst = rx.local_addr().unwrap();
+	let mut rig = Rig::new("ownaddrout");
+	rig.cfg.outputs.get_mut("ams").unwrap().complete = Some(dst);
+	rig.run();
+	rig.handshake();
+	let want = shred(1203);
+	rig.send_data(1, "complete", 1, &want);
+	assert_eq!(rig.got(&rx).as_deref(), Some(want.as_slice()));
+	rig.stop();
 }
 
 #[test]
@@ -906,4 +1071,538 @@ fn a_primed_lease_reports_only_when_red_or_the_hour_is_up() {
 	assert_eq!(chain.lock().unwrap().unsent(), 0);
 	stop.store(true, Ordering::Relaxed);
 	handle.join().unwrap();
+}
+
+// Bug 3 (live 2026-12-17): a primed lane ran the HELLO/KEEPALIVE path and the sender
+// counted 5 unknown_seat drops. quasar lists only paid green Private leases, so a
+// primed lane must never send UDP to the sender: its reports go to the site over HTTPS.
+#[test]
+fn a_primed_lane_sends_no_udp_to_the_sender() {
+	let mut rig = Rig::new("primed-no-udp");
+	*rig.site.mode.lock().unwrap() = "primed".to_string();
+	rig.run();
+	// Several keepalive intervals: a paid lane would have sent HELLOs and KEEPALIVEs by now.
+	thread::sleep(Duration::from_millis(1200));
+	assert_eq!(rig.sender.hellos.load(Ordering::Relaxed), 0, "a primed lane sent a HELLO");
+	assert_eq!(rig.sender.keepalives.load(Ordering::Relaxed), 0, "a primed lane sent a KEEPALIVE");
+	assert_eq!(rig.site.key_calls.load(Ordering::Relaxed), 0, "a primed lane fetched keys");
+	let lane = rig.lane();
+	assert_eq!(lane["mode"], "primed");
+	assert_eq!(lane["lease"], SEAT, "the primed lane lost its lease id");
+	rig.stop();
+}
+
+// the owner 2026-12-17: "shouldn't have to turn on the shreds to start liaison.
+// should not have to enter IP to start liaison": a primed lease with no sender in
+// the region must still run its lane.
+#[test]
+fn a_primed_lease_without_a_sender_still_runs() {
+	let mut rig = Rig::new("primed-no-sender");
+	*rig.site.mode.lock().unwrap() = "primed".to_string();
+	*rig.site.sender.lock().unwrap() = String::new();
+	rig.run();
+	let lane = rig.lane();
+	assert_eq!(lane["mode"], "primed");
+	assert_eq!(lane["lease"], SEAT);
+	assert_eq!(lane["sender"], "");
+	assert_eq!(rig.sender.hellos.load(Ordering::Relaxed), 0);
+	rig.stop();
+}
+
+// C69, C73: DATA arrives only on the single saved dst port; the ephemeral
+// control socket ignores DATA, and the DATA socket rejects control magics.
+#[test]
+fn data_arrives_only_on_saved_port_and_control_port_ignores_data() {
+	let mut rig = Rig::new("saved-port-only");
+	rig.run();
+	rig.handshake();
+	let ctrl_peer = rig.peer();
+	let dst = rig.data_dst();
+	assert_ne!(ctrl_peer.port(), dst.port());
+
+	let ckey = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 1));
+	let head = Header { period: 1, feed: wire::COMPLETE, boot_salt: BOOT, seq: 1 };
+	let mut pkt = Vec::new();
+	let len = wire::seal(&ckey, &head, &shred(512), &mut pkt).unwrap();
+
+	// 1. Sealed DATA sent to the ephemeral control port is ignored.
+	rig.sender.sock.send_to(&pkt[..len], ctrl_peer).unwrap();
+	assert!(rig.nothing(rig.out(1)), "control socket must never decrypt DATA");
+	assert_eq!(rig.lane()["packets_in"], 0);
+
+	// 2. A control packet (KEEPALIVE-sized KLK1) sent to the DATA port is dropped
+	//    as short without triggering a key refresh.
+	let calls_before = rig.site.key_calls.load(Ordering::Relaxed);
+	let fake_ctrl = wire::keepalive(&machine(), SEAT, 1_765_000_000, 1, &[0u8; 16]);
+	rig.sender.sock.send_to(&fake_ctrl, dst).unwrap();
+	assert!(rig.lane_is("dropped.short", 1));
+	thread::sleep(Duration::from_millis(250));
+	assert_eq!(rig.site.key_calls.load(Ordering::Relaxed), calls_before,
+		"control magic on DATA port must not trigger unknown_period key refresh");
+
+	// 3. DATA sent to the saved port opens cleanly (wire feed byte preserved).
+	rig.send_data(1, "complete", 2, &shred(700));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(700));
+	rig.stop();
+}
+
+// C69, C73: changing port on /me rebinds live with no restart, and port 0 unbinds.
+#[test]
+fn live_port_change_rebinds_without_restart_and_zero_port_unbinds() {
+	let mut rig = Rig::new("live-rebind");
+	let old_port = rig.site.port.load(Ordering::Relaxed);
+	rig.run();
+	rig.handshake();
+	rig.send_data(1, "complete", 1, &shred(400));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(400));
+
+	let holder = UdpSocket::bind("0.0.0.0:0").unwrap();
+	let next_port = holder.local_addr().unwrap().port();
+	drop(holder);
+	rig.site.port.store(next_port, Ordering::Relaxed);
+	assert!(rig.wait_for(|| {
+		rig.lane()["port"].as_u64() == Some(next_port as u64)
+	}, 8), "new port never bound: {}", rig.lane());
+	assert!(UdpSocket::bind(("0.0.0.0", old_port)).is_ok(),
+		"old port {old_port} stayed bound");
+
+	rig.send_data(1, "complete", 2, &shred(420));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(420));
+
+	// Turning the feed off (port 0) unbinds DATA while control ACKs continue.
+	rig.site.port.store(0, Ordering::Relaxed);
+	assert!(rig.wait_for(|| rig.lane()["port"].as_u64() == Some(0), 8),
+		"port did not unbind to 0: {}", rig.lane());
+	assert!(UdpSocket::bind(("0.0.0.0", next_port)).is_ok(),
+		"port {next_port} stayed bound after unbind");
+	let acks = rig.lane()["acks"].as_u64().unwrap_or(0);
+	assert!(rig.wait_for(|| rig.lane()["acks"].as_u64().unwrap_or(0) > acks, 4),
+		"control ACKs stopped when DATA port was 0");
+	rig.stop();
+}
+
+// C69: an IPv6 sender ([::1]) binds [::]:<port> for DATA and keeps control on IPv6.
+#[test]
+fn ipv6_sender_binds_v6_wildcard_port_and_delivers_data() {
+	let mut rig = Rig::build_family("ipv6-data", true, true);
+	rig.run();
+	rig.handshake();
+	assert!(rig.peer().is_ipv6());
+	assert!(rig.data_dst().is_ipv6());
+	rig.send_data(1, "complete", 1, &shred(768));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(768));
+	rig.stop();
+}
+
+// Cross-check PHP korona_liaison_lease_port output against the Rust daemon's /me parser.
+#[test]
+fn php_lease_port_matches_daemon_me_parsing() {
+	let lib = concat!(env!("CARGO_MANIFEST_DIR"), "/../site/korona-liaison/lib.php");
+	let cp = free_port(false);
+	let code = format!(
+		"require $argv[1]; \
+		 $p = korona_liaison_lease_port(\
+		   ['mode' => 'paid', 'feeds' => 'complete'], \
+		   ['tier' => 'private', 'complete_on' => 1, \
+		    'complete_dst' => '46.110.44.82:{cp}']); \
+		 echo json_encode(['port' => $p]);"
+	);
+	let out = std::process::Command::new("php").args(["-r", &code, lib]).output().unwrap();
+	assert!(out.status.success(), "php: {}", String::from_utf8_lossy(&out.stderr));
+	let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+	assert_eq!(parsed["port"].as_u64(), Some(cp as u64));
+
+	let mut rig = Rig::new("php-port");
+	rig.site.port.store(parsed["port"].as_u64().unwrap() as u16, Ordering::Relaxed);
+	rig.run();
+	rig.handshake();
+	rig.send_data(1, "complete", 1, &shred(333));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(333));
+	rig.stop();
+}
+
+// C72 Stage 1 speed fix: at a low packet rate (1 packet every 5 ms, never filling
+// RECV_BATCH = 32), recvmmsg with flags = 0 blocked every shred until SO_RCVTIMEO
+// (50,000 us); MSG_WAITFORONE relays each shred as soon as it arrives.
+#[test]
+fn low_rate_shreds_relay_immediately_with_msg_waitforone() {
+	let mut rig = Rig::new("waitforone-low-rate");
+	rig.run();
+	rig.handshake();
+	assert!(rig.lane()["rcvbuf"].as_u64().unwrap_or(0) > 0,
+		"SO_RCVBUF was not recorded: {}", rig.lane());
+	// Warm the path with one shred before timing.
+	rig.send_data(1, "complete", 1, &shred(1228));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(1228));
+
+	let mut samples_us = Vec::with_capacity(20);
+	let payload = shred(1228);
+	for seq in 2..=21 {
+		thread::sleep(Duration::from_millis(5));
+		let t0 = Instant::now();
+		rig.send_data(1, "complete", seq, &payload);
+		let got = rig.got(rig.out(1)).expect("shred must arrive");
+		let us = t0.elapsed().as_micros() as u64;
+		assert_eq!(got, payload);
+		samples_us.push(us);
+	}
+	samples_us.sort_unstable();
+	let p50 = samples_us[samples_us.len() / 2];
+	let p95 = samples_us[samples_us.len() * 19 / 20];
+	// Old flags = 0 held every single low-rate packet for >= 50,000 us (SO_RCVTIMEO).
+	assert!(p50 < 5_000, "low-rate p50 {p50} us (samples {samples_us:?})");
+	assert!(p95 < 15_000, "low-rate p95 {p95} us (samples {samples_us:?})");
+	rig.stop();
+}
+
+// Live gap bug 1 (the sender + our build host 0.6.0, 2026-12-17): korona-quasar accepts a cookie only
+// for cur and cur - 1 30 s buckets and expires the learned seat after LEASE_STOP = 15 s,
+// while NY <-> AMS RTT (~75 ms) exceeds RECV_TIMEOUT (50 ms). Across >2 cookie buckets
+// with the real 5 s keepalive cadence, Liaison must renew its cookie proactively so
+// bad_cookie is 0 and the learned seat never expires.
+#[test]
+fn cookie_renews_before_expiry_across_two_buckets_with_zero_bad_cookie() {
+	let d = dir("cookie-two-buckets");
+	let ctrl_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+	ctrl_sock.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+	let sender_addr = ctrl_sock.local_addr().unwrap();
+	let data_port = free_port(false);
+
+	let site = Arc::new(Site::default());
+	*site.sender.lock().unwrap() = sender_addr.to_string();
+	site.port.store(data_port, Ordering::Relaxed);
+	site.period.store(51, Ordering::Relaxed);
+	site.ends.store(now() + 600, Ordering::Relaxed);
+	let (url, _site_thread) = fake_site(site.clone());
+	let key = machine();
+	state::save(
+		&d,
+		&MachineState {
+			site: url.clone(),
+			seed: key.seed_b64(),
+			pubkey: key.pubkey_b64(),
+			machine_id: Some(MACHINE_ID),
+		},
+	)
+	.unwrap();
+	let (complete_out, complete_addr) = output();
+	complete_out
+		.set_read_timeout(Some(Duration::from_millis(100)))
+		.unwrap();
+
+	let bad_cookie = counter();
+	let accepted_ka = counter();
+	let seat_expiries = counter();
+	let learned = Arc::new(AtomicBool::new(false));
+	let sender_stop = Arc::new(AtomicBool::new(false));
+
+	let (bc_w, ka_w, exp_w, lrn_w, st_w) = (
+		bad_cookie.clone(),
+		accepted_ka.clone(),
+		seat_expiries.clone(),
+		learned.clone(),
+		sender_stop.clone(),
+	);
+	let send_sock = ctrl_sock.try_clone().unwrap();
+	let sender_ctrl = thread::spawn(move || {
+		let pubkey = machine().pubkey_b64();
+		let mut last_seen = Option::<Instant>::None;
+		let lease_stop = Duration::from_secs(15);
+		while !st_w.load(Ordering::Relaxed) {
+			let mut buf = [0u8; wire::KEEPALIVE_LEN];
+			if let Ok((len, from)) = ctrl_sock.recv_from(&mut buf) {
+				let cur = wire::bucket(now().max(0) as u64);
+				if len == wire::HELLO_LEN && buf[..4] == *b"KLH1" {
+					let mut pkt = [0u8; wire::COOKIE_LEN];
+					pkt[..4].copy_from_slice(b"KLC1");
+					pkt[4..20].copy_from_slice(&wire::cookie_for(
+						&SECRET,
+						&from.ip(),
+						from.port(),
+						cur,
+					));
+					pkt[20..].copy_from_slice(&cur.to_le_bytes());
+					let reply_sock = ctrl_sock.try_clone().unwrap();
+					// Simulate NY <-> AMS ~75 ms WAN RTT (> RECV_TIMEOUT = 50 ms).
+					thread::spawn(move || {
+						thread::sleep(Duration::from_millis(75));
+						let _ = reply_sock.send_to(&pkt, from);
+					});
+				} else if len == wire::KEEPALIVE_LEN && buf[..4] == *b"KLK1" {
+					let b = u64::from_le_bytes(buf[20..28].try_into().unwrap());
+					let got_c: [u8; 16] = buf[28..wire::KEEPALIVE_SIGNED].try_into().unwrap();
+					let want = wire::cookie_for(&SECRET, &from.ip(), from.port(), b);
+					let prev = wire::cookie_for(
+						&SECRET,
+						&from.ip(),
+						from.port(),
+						b.wrapping_sub(1),
+					);
+					let bucket_ok = b == cur || b == cur.wrapping_sub(1);
+					if !bucket_ok || (got_c != want && got_c != prev) {
+						bc_w.fetch_add(1, Ordering::Relaxed);
+					} else if verify(
+						&b64(&buf[wire::KEEPALIVE_SIGNED..]),
+						&buf[..wire::KEEPALIVE_SIGNED],
+						&pubkey,
+					) {
+						ka_w.fetch_add(1, Ordering::Relaxed);
+						last_seen = Some(Instant::now());
+						lrn_w.store(true, Ordering::Relaxed);
+						send_ack(&ctrl_sock, from, &buf);
+					}
+				}
+			}
+			if lrn_w.load(Ordering::Relaxed)
+				&& last_seen.is_some_and(|t| t.elapsed() >= lease_stop)
+			{
+				lrn_w.store(false, Ordering::Relaxed);
+				exp_w.fetch_add(1, Ordering::Relaxed);
+			}
+		}
+	});
+
+	let (lrn_d, st_d) = (learned.clone(), sender_stop.clone());
+	let sender_data = thread::spawn(move || {
+		let key = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 51));
+		let dst: SocketAddr = format!("127.0.0.1:{data_port}").parse().unwrap();
+		let payload = shred(1203);
+		let mut seq = 1u64;
+		let mut pkt = Vec::new();
+		while !st_d.load(Ordering::Relaxed) {
+			if lrn_d.load(Ordering::Relaxed) {
+				let head = Header {
+					period: 51,
+					feed: wire::COMPLETE,
+					boot_salt: BOOT,
+					seq,
+				};
+				let len = wire::seal(&key, &head, &payload, &mut pkt).unwrap();
+				let _ = send_sock.send_to(&pkt[..len], dst);
+				seq += 1;
+			}
+			thread::sleep(Duration::from_millis(50));
+		}
+	});
+
+	let mut cfg = Config::new(&url, &d);
+	cfg.outputs.insert(
+		"ams".into(),
+		Outputs { leader: None, complete: Some(complete_addr) },
+	);
+	cfg.allow_loopback_sender = true;
+	cfg.keepalive = Duration::from_secs(daemon::KEEPALIVE_SECS);
+	cfg.ack_stop = Duration::from_secs(daemon::ACK_STOP_SECS);
+	cfg.status_every = Duration::from_millis(200);
+	cfg.me_every = Duration::from_secs(2);
+	let d_cfg = cfg.clone();
+	let daemon_h = thread::spawn(move || {
+		let _ = daemon::run(&d_cfg);
+	});
+
+	assert!(
+		wait_until(|| learned.load(Ordering::Relaxed), 10),
+		"sender never learned seat"
+	);
+	let b0 = wire::bucket(now().max(0) as u64);
+	// Cross two full 30 s bucket edges (into b0 + 2) plus >15 s (LEASE_STOP) and run >60 s.
+	let min_end = Instant::now() + Duration::from_secs(62);
+	let bucket2_end = ((b0 + 2) * wire::BUCKET_SECONDS + 17) as i64;
+	let mut last_pkt = Instant::now();
+	let mut max_gap_ms = 0u64;
+	let mut rcv = [0u8; 2000];
+	while Instant::now() < min_end || now() < bucket2_end {
+		if complete_out.recv(&mut rcv).is_ok() {
+			let gap = last_pkt.elapsed().as_millis() as u64;
+			max_gap_ms = max_gap_ms.max(gap);
+			last_pkt = Instant::now();
+		}
+	}
+
+	cfg.stop.store(true, Ordering::Relaxed);
+	sender_stop.store(true, Ordering::Relaxed);
+	let _ = daemon_h.join();
+	let _ = sender_ctrl.join();
+	let _ = sender_data.join();
+
+	let bc = bad_cookie.load(Ordering::Relaxed);
+	let exp = seat_expiries.load(Ordering::Relaxed);
+	let ka = accepted_ka.load(Ordering::Relaxed);
+	assert_eq!(bc, 0, "sender saw {bc} bad_cookie drops across >2 buckets");
+	assert_eq!(exp, 0, "learned seat expired {exp} times (max gap {max_gap_ms} ms)");
+	assert!(max_gap_ms < 1_000, "stream gap {max_gap_ms} ms across bucket rollover");
+	assert!(ka >= 10, "expected >=10 accepted keepalives, got {ka}");
+}
+
+// Live gap bug 2 (our build host 0.6.0, 2026-12-17: dropped.unknown_period = 16,798): at
+// period_ends Liaison calls /keys, advancing the site lazily from period 50 to 51, while
+// korona-quasar keeps sealing with period 50 until its next 5 s agent/consumers pull
+// (~2.7 s on the sender). Liaison must hold period 51 before any DATA uses it AND keep
+// period 50 for the overlap so unknown_period is 0 and no packet is lost.
+#[test]
+fn period_rollover_keeps_previous_key_while_sender_polls_so_unknown_period_is_zero() {
+	let mut rig = Rig::new("rollover-overlap");
+	rig.site.period.store(50, Ordering::Relaxed);
+	rig.site.ends.store(now() + 5, Ordering::Relaxed);
+	rig.site.offer_next.store(true, Ordering::Relaxed);
+	rig.site.next_window.store(3, Ordering::Relaxed);
+	rig.site.lazy_roll.store(180, Ordering::Relaxed);
+	rig.cfg.key_prefetch = Duration::from_secs(2);
+	rig.run();
+	assert!(rig.wait_for(|| rig.sender.keepalives.load(Ordering::Relaxed) >= 1, 8));
+	assert!(rig.wait_for(|| rig.lane()["key_period"].as_u64() == Some(50), 8));
+	let want_port = rig.site.port.load(Ordering::Relaxed) as u64;
+	assert!(rig.wait_for(|| rig.lane()["port"].as_u64() == Some(want_port), 8));
+
+	let dst = rig.data_dst();
+	let send_sock = rig.sender.sock.try_clone().unwrap();
+	let site_ref = rig.site.clone();
+	let stop_send = Arc::new(AtomicBool::new(false));
+	let stop_w = stop_send.clone();
+
+	// Stream DATA every 10 ms; sender polls site.period only every 2,700 ms (reproducing
+	// korona-quasar's 2.69 s pull lag after Liaison's /keys call moved the site 50 -> 51).
+	let writer = thread::spawn(move || {
+		let k50 = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 50));
+		let k51 = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 51));
+		let mut sender_period = 50u32;
+		let mut next_pull = Instant::now() + Duration::from_millis(2700);
+		let mut seq = 0u64;
+		let mut pkt = Vec::new();
+		let body = shred(1203);
+		while !stop_w.load(Ordering::Relaxed) {
+			if Instant::now() >= next_pull {
+				sender_period = site_ref.period.load(Ordering::Relaxed) as u32;
+				next_pull = Instant::now() + Duration::from_millis(2700);
+			}
+			seq += 1;
+			let key = if sender_period == 50 { &k50 } else { &k51 };
+			let head = Header {
+				period: sender_period,
+				feed: wire::COMPLETE,
+				boot_salt: BOOT,
+				seq,
+			};
+			let len = wire::seal(key, &head, &body, &mut pkt).unwrap();
+			let _ = send_sock.send_to(&pkt[..len], dst);
+			thread::sleep(Duration::from_millis(10));
+		}
+		(seq, sender_period)
+	});
+
+	let out_sock = rig.out(1).try_clone().unwrap();
+	out_sock
+		.set_read_timeout(Some(Duration::from_millis(100)))
+		.unwrap();
+	let mut received = 0u64;
+	let mut max_gap_ms = 0u64;
+	let mut last_rx = Instant::now();
+	let run_until = Instant::now() + Duration::from_secs(10);
+	let mut rbuf = [0u8; 2000];
+	while Instant::now() < run_until {
+		if let Ok(n) = out_sock.recv(&mut rbuf) {
+			assert_eq!(n, 1203);
+			if received > 0 {
+				max_gap_ms = max_gap_ms.max(last_rx.elapsed().as_millis() as u64);
+			}
+			last_rx = Instant::now();
+			received += 1;
+		}
+	}
+	stop_send.store(true, Ordering::Relaxed);
+	let (sent, final_sender_period) = writer.join().unwrap();
+	// Drain any tail packets already queued in loopback buffer.
+	while let Ok(n) = out_sock.recv(&mut rbuf) {
+		assert_eq!(n, 1203);
+		received += 1;
+	}
+
+	let lane = rig.lane();
+	rig.stop();
+	assert_eq!(lane["key_period"].as_u64(), Some(51), "daemon never rolled to 51: {lane}");
+	assert_eq!(final_sender_period, 51, "sender never pulled period 51");
+	assert_eq!(
+		lane["dropped"]["unknown_period"].as_u64(),
+		Some(0),
+		"unknown_period drops during rollover: {lane}"
+	);
+	assert_eq!(lane["dropped"]["bad_tag"].as_u64(), Some(0), "{lane}");
+	assert_eq!(
+		received, sent,
+		"lost {} packets across rollover (max gap {max_gap_ms} ms)",
+		sent.saturating_sub(received)
+	);
+	assert!(max_gap_ms < 250, "stream gap {max_gap_ms} ms during period rollover");
+}
+
+#[test]
+fn signed_build_hashes_and_check_programs_flow_on_keys_and_reports() {
+	let mut rig = Rig::new("c77check");
+	let nonce1 = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+	let good_prog = json!({
+		"v": 1,
+		"nonce": nonce1,
+		"max_ms": 200,
+		"ops": [
+			{"op": "exe_range", "dst": 1, "off": 0, "len": 64, "mode": "sha256"},
+			{"op": "mem_text", "dst": 2, "off": 0, "len": 64},
+			{"op": "uname_release", "dst": 3},
+			{"op": "hmac", "dst": 4, "key": 0, "in": [1, 2, 3]}
+		],
+		"out": 4,
+		"export": [3]
+	});
+	*rig.site.next_check.lock().unwrap() = Some(good_prog.clone());
+	rig.site.ends.store(now() + 2, Ordering::Relaxed);
+	rig.site.lazy_roll.store(300, Ordering::Relaxed);
+	rig.run();
+	rig.handshake();
+
+	// Wait for the period rollover key call, which must carry check_answer for good_prog.
+	assert!(
+		rig.wait_for(|| rig.site.key_calls.load(Ordering::Relaxed) >= 2, 8),
+		"second /keys call did not fire"
+	);
+	let expected = korona_liaison::check::run_program(&good_prog).unwrap();
+	let hashes = korona_liaison::check::startup_hashes();
+	{
+		let bodies = rig.site.key_bodies.lock().unwrap();
+		assert_eq!(bodies[0]["exe_sha256"].as_str(), Some(hashes.exe_sha256.as_str()));
+		assert_eq!(bodies[0]["bpf_sha256"].as_str(), Some(hashes.bpf_sha256.as_str()));
+		assert_eq!(bodies[1]["exe_sha256"].as_str(), Some(hashes.exe_sha256.as_str()));
+		assert_eq!(bodies[1]["check_answer"]["nonce"], json!(nonce1));
+		assert_eq!(bodies[1]["check_answer"]["out"], expected["out"]);
+	}
+
+	// Now issue a forbidden-primitive program on the next /keys response: Liaison must refuse
+	// to run it and send NO check_answer.
+	*rig.site.next_check.lock().unwrap() = Some(json!({
+		"v": 1,
+		"nonce": "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
+		"ops": [{"op": "exec", "dst": 1}],
+		"out": 1
+	}));
+	let prev_calls = rig.site.key_calls.load(Ordering::Relaxed);
+	// Trigger an unknown-period refresh twice: once to receive the forbidden check, once to
+	// verify the next request carries no check_answer.
+	rig.send_data(99, "complete", 1, &shred(200));
+	assert!(rig.wait_for(
+		|| rig.site.key_calls.load(Ordering::Relaxed) > prev_calls,
+		8
+	));
+	thread::sleep(Duration::from_millis(1200));
+	rig.send_data(99, "complete", 2, &shred(200));
+	assert!(rig.wait_for(
+		|| rig.site.key_calls.load(Ordering::Relaxed) >= prev_calls + 2,
+		8
+	));
+	{
+		let bodies = rig.site.key_bodies.lock().unwrap();
+		let last = bodies.last().unwrap();
+		assert!(
+			last.get("check_answer").is_none(),
+			"forbidden primitive must produce no check_answer: {last}"
+		);
+	}
+	rig.stop();
 }

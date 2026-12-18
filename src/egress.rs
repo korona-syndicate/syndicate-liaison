@@ -18,15 +18,37 @@ use aya::programs::{LinkOrder, SchedClassifier, TcAttachType};
 use aya::Ebpf;
 use serde_json::{json, Value};
 use std::collections::HashMap as Map;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::AsFd;
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// Built by build-repro.sh from bpf/egress.c; the sha256 is pinned there.
-const OBJECT: &[u8] = include_bytes!("../bpf/egress.o");
+// Compiled from bpf/egress.c by build.rs; no precompiled object is shipped, and
+// build-repro.sh pins the sha256 of the bytes clang must produce.
+const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/egress.o"));
 const PROGRAM: &str = "egress_hook";
+static LOADED_BPF_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// Embedded egress eBPF object bytes handed to the kernel loader (C75).
+pub fn object_bytes() -> &'static [u8] {
+	OBJECT
+}
+
+/// Fd of the loaded egress eBPF program, or -1 when off (C77).
+pub fn loaded_prog_fd() -> i32 {
+	LOADED_BPF_FD.load(Ordering::Relaxed)
+}
+
+struct ProgFdGuard;
+
+impl Drop for ProgFdGuard {
+	fn drop(&mut self) {
+		LOADED_BPF_FD.store(-1, Ordering::Relaxed);
+	}
+}
 // NOTES-4-egress.md F: the ring is 300 one-second slots, so a reader can rebuild 5 minutes.
 const RING: u32 = 300;
 const CANARY_WINDOW: u32 = 6;
@@ -263,11 +285,15 @@ fn kind_name(arphrd: u16) -> &'static str {
 	}
 }
 
-// Attach every non-lo interface. Ethernet and header-less tunnels are parsed; other
-// ARPHRD kinds are attached in bytes-only mode so their traffic is not invisible.
-fn hook_kind(link: &LinkInfo) -> Result<u8, String> {
+// Attach external interfaces only. Loopback and local container links
+// (bridge, veth) are internal (our design notes C74); physical NICs, tunnels
+// and macvlan/ipvlan are attached and counted.
+pub fn hook_kind(link: &LinkInfo) -> Result<u8, String> {
 	if link.name == "lo" || link.arphrd == netlink::ARPHRD_LOOPBACK {
 		return Err(format!("{} is loopback", link.name));
+	}
+	if matches!(link.kind.as_str(), "bridge" | "veth") {
+		return Err(format!("{} is internal {}", link.name, link.kind));
 	}
 	match link.arphrd {
 		netlink::ARPHRD_ETHER => Ok(1),
@@ -330,6 +356,10 @@ fn worker(mode: Mode, window_secs: u32, jitter: u32, stop: Arc<AtomicBool>,
 	if let Err(err) = prog.load() {
 		off(shared, format!("bpf load: {err}"));
 		return;
+	}
+	let _fd_guard = ProgFdGuard;
+	if let Ok(fd) = prog.fd() {
+		LOADED_BPF_FD.store(fd.as_fd().as_raw_fd(), Ordering::Relaxed);
 	}
 
 	let mut attached: Map<u32, Attached> = Map::new();

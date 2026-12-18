@@ -2,7 +2,7 @@
 // of a window's one-second counts, the 20th percentile of a single destination derived from its
 // bucket histogram, and the red rule the daemon applies locally so a primed lease can upload on
 // its own red. Design: NOTES-4-egress.md F, and the same rules the site applies in
-// wp-mu/korona-liaison/lib.php (korona_liaison_window_verdict).
+// site/korona-liaison/lib.php (korona_liaison_window_verdict).
 
 pub const FLOOR_BPS: u64 = 10_000_000; // lib.php KORONA_LIAISON_FLOOR_BPS
 pub const SHRED_MATCH_RED: u64 = 3; // lib.php KORONA_LIAISON_SHRED_MATCH_RED
