@@ -934,8 +934,11 @@ impl Feed {
 }
 
 impl Source for Feed {
-	fn windows(&self) -> Vec<Window> {
-		std::mem::take(&mut *self.given.lock().unwrap())
+	fn windows(&self, seen: &mut u64) -> Vec<Window> {
+		let given = self.given.lock().unwrap();
+		let fresh = given[*seen as usize..].to_vec();
+		*seen = given.len() as u64;
+		fresh
 	}
 
 	fn state(&self) -> String {
@@ -945,9 +948,7 @@ impl Source for Feed {
 
 fn window(seq: i64) -> Window {
 	Window { start: seq * 300, close: seq * 300 + 300, t: now(),
-        // t is the wall clock at the close, so the age rule (paid always,
-        // primed hourly) reads
-		// a fresh window as fresh.
+		// t is the wall clock at the close, so the site reads a fresh window as fresh.
 		seconds: 300, host_p20_bps: 1_000_000, host_p50_bps: 2_000_000,
 		shredsize_p20_pps: 60, shred_match: 0, top_dst_p20_bps: 400_000, canary: 1, dsts: 3,
 		dst_overflow: false }
@@ -964,9 +965,9 @@ fn wait_until(what: impl Fn() -> bool, secs: u64) -> bool {
 	false
 }
 
-fn report_spec(url: &str, d: &Path, mode: &str, upload_every: Duration) -> Spec {
+fn report_spec(url: &str, d: &Path, mode: &str) -> Spec {
 	Spec { site: url.to_string(), seed: machine().seed_b64(), id: MACHINE_ID,
-		region: "ams".into(), mode: mode.into(), dir: d.to_path_buf(), upload_every,
+		region: "ams".into(), mode: mode.into(), dir: d.to_path_buf(),
 		keepalive_sent: Arc::new(AtomicBool::new(true)) }
 }
 
@@ -979,7 +980,7 @@ fn the_report_chain_is_uploaded_and_a_restart_continues_it() {
 	let rows = Rows::default();
 	let stop = Arc::new(AtomicBool::new(false));
 	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
-	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::from_secs(3600)),
+	let handle = report::spawn(report_spec(&url, &d, "paid"),
 		feed.clone(), chain.clone(), rows.clone(), stop.clone());
 	feed.give(window(1));
 	feed.give(window(2));
@@ -994,12 +995,13 @@ fn the_report_chain_is_uploaded_and_a_restart_continues_it() {
 	assert_eq!(stored["seq"], 2);
 	assert_eq!(stored["unsent"].as_array().unwrap().len(), 0);
 	assert_eq!(stored["chain_break"], false);
-    // Restart: a fresh chain from the file continues the same chain, never
-    // starts a new one.
+	// Restart: a new process, so a new window source, and a chain from the file that
+	// continues the same one.
+	let feed = Feed::new("on");
 	let stop = Arc::new(AtomicBool::new(false));
 	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
 	assert_eq!(chain.lock().unwrap().seq(), 2);
-	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::from_secs(3600)),
+	let handle = report::spawn(report_spec(&url, &d, "paid"),
 		feed.clone(), chain.clone(), rows.clone(), stop.clone());
 	feed.give(window(3));
 	assert!(wait_until(|| site.chain.lock().unwrap().len() == 3, 8),
@@ -1033,7 +1035,7 @@ fn an_entry_a_keys_request_carried_is_reconciled_as_already_recorded() {
 	let feed = Feed::new("on");
 	let rows = Rows::default();
 	let stop = Arc::new(AtomicBool::new(false));
-	let handle = report::spawn(report_spec(&url, &d, "paid", Duration::ZERO),
+	let handle = report::spawn(report_spec(&url, &d, "paid"),
 		feed, chain.clone(), rows.clone(), stop.clone());
 	assert!(wait_until(|| chain.lock().unwrap().unsent() == 0, 8),
 		"the already-recorded entry stayed in the queue");
@@ -1045,30 +1047,56 @@ fn an_entry_a_keys_request_carried_is_reconciled_as_already_recorded() {
 }
 
 #[test]
-fn a_primed_lease_reports_only_when_red_or_the_hour_is_up() {
+fn test_l7_primed_lease_uploads_each_window_when_it_closes() {
 	let site = Arc::new(Site::default());
 	let (url, _site) = fake_site(site.clone());
 	let d = dir("report-primed");
-	// upload_every is the hour; a green window must not upload, a red one must.
 	let feed = Feed::new("on");
 	let rows = Rows::default();
 	let stop = Arc::new(AtomicBool::new(false));
 	let chain = Arc::new(Mutex::new(Chain::load(&d, "ams")));
-	let handle = report::spawn(report_spec(&url, &d, "primed", Duration::from_secs(3600)),
-		feed.clone(), chain.clone(), rows.clone(), stop.clone());
+	let handle = report::spawn(
+		report_spec(&url, &d, "primed"),
+		feed.clone(),
+		chain.clone(),
+		rows.clone(),
+		stop.clone(),
+	);
 	feed.give(window(1));
-	thread::sleep(Duration::from_millis(400));
-	assert_eq!(chain.lock().unwrap().unsent(), 1, "a green primed window uploaded");
-	assert_eq!(site.report_calls.load(Ordering::Relaxed), 0);
-	let mut red = window(2);
-	red.shred_match = 3;
-	feed.give(red);
-    // A red primed lease uploads the whole backlog: the site needs every link
-    // of the chain,
-	// so the green entry it had not taken yet goes with the red one.
-	assert!(wait_until(|| site.chain.lock().unwrap().len() == 2, 8),
-		"a red primed window did not upload at once");
-	assert_eq!(chain.lock().unwrap().unsent(), 0);
+	assert!(
+		wait_until(
+			|| site.chain.lock().unwrap().len() == 1
+				&& chain.lock().unwrap().unsent() == 0,
+			4
+		),
+		"first green primed window did not upload when it closed"
+	);
+	feed.give(window(2));
+	assert!(
+		wait_until(
+			|| site.chain.lock().unwrap().len() == 2
+				&& chain.lock().unwrap().unsent() == 0,
+			4
+		),
+		"second green primed window did not upload when it closed"
+	);
+	let lib = concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../site/korona-liaison/lib.php"
+	);
+	let entries_json =
+		serde_json::to_string(&*site.entries.lock().unwrap()).unwrap();
+	let out = std::process::Command::new("php")
+		.args([
+			"-r",
+			"require $argv[1]; $e = json_decode($argv[2], true); \
+			 echo korona_liaison_gate_open([$e[0]], 'primed', time()) ? 'open' : 'closed';",
+			lib,
+			&entries_json,
+		])
+		.output()
+		.unwrap();
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "open");
 	stop.store(true, Ordering::Relaxed);
 	handle.join().unwrap();
 }
@@ -1605,4 +1633,933 @@ fn signed_build_hashes_and_check_programs_flow_on_keys_and_reports() {
 		);
 	}
 	rig.stop();
+}
+
+fn mini_check_prog(nonce: &str) -> Value {
+	json!({
+		"v": 1,
+		"nonce": nonce,
+		"max_ms": 200,
+		"ops": [
+			{"op": "uname_release", "dst": 1},
+			{"op": "hmac", "dst": 2, "key": 0, "in": [1]}
+		],
+		"out": 2,
+		"export": [1]
+	})
+}
+
+fn read_http_req(stream: &mut TcpStream) -> Option<(String, String, String)> {
+	let mut head = Vec::new();
+	let mut byte = [0u8; 1];
+	while !head.ends_with(b"\r\n\r\n") {
+		if stream.read(&mut byte).unwrap_or(0) == 0 {
+			return None;
+		}
+		head.push(byte[0]);
+	}
+	let head_str = String::from_utf8_lossy(&head).into_owned();
+	let lines: Vec<&str> = head_str.lines().collect();
+	let headers: Vec<(String, String)> = lines[1..]
+		.iter()
+		.filter_map(|l| l.split_once(':'))
+		.map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+		.collect();
+	let len = header(&headers, "content-length")
+		.parse::<usize>()
+		.unwrap_or(0);
+	let mut body = vec![0u8; len];
+	if !body.is_empty() {
+		stream.read_exact(&mut body).ok()?;
+	}
+	let mut req = lines[0].split_whitespace();
+	let method = req.next().unwrap_or("").to_string();
+	let url = req.next().unwrap_or("").to_string();
+	let (_, rest) = url.split_once("rest_route=")?;
+	let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
+	let body_str = String::from_utf8_lossy(&body).into_owned();
+	if !signed(&method, path, &body_str, &headers) {
+		return None;
+	}
+	Some((method, path.to_string(), body_str))
+}
+
+fn write_http_json(stream: &mut TcpStream, status: u16, body: &Value) {
+	let s = body.to_string();
+	let text = format!(
+		"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+		 Content-Length: {}\r\nConnection: close\r\n\r\n{s}",
+		s.len()
+	);
+	let _ = stream.write_all(text.as_bytes());
+	let _ = stream.flush();
+}
+
+#[test]
+fn test_l1_no_keys_polls_at_most_every_five_seconds_and_recovers_from_checkless_403() {
+	let d = dir("l1-recovery");
+	let sender = fake_sender();
+	let data_port = free_port(false);
+	let phase = Arc::new(AtomicU64::new(0));
+	let calls_in_403 = Arc::new(AtomicU64::new(0));
+	let period_now = Arc::new(AtomicU64::new(1));
+	let nonce1 = "1111111111111111111111111111111111111111111111111111111111111111";
+	let nonce2 = "2222222222222222222222222222222222222222222222222222222222222222";
+
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let sender_str = sender.addr.to_string();
+	let (ph_s, c403_s, per_s) =
+		(phase.clone(), calls_in_403.clone(), period_now.clone());
+	thread::spawn(move || {
+		for stream in listener.incoming().flatten() {
+			let mut stream = stream;
+			let Some((_, path, body)) = read_http_req(&mut stream) else {
+				write_http_json(&mut stream, 401, &json!({"ok": false}));
+				continue;
+			};
+			match path.as_str() {
+				"/korona/v1/liaison/me" => {
+					write_http_json(
+						&mut stream,
+						200,
+						&json!({
+							"ok": true,
+							"machine": {"id": MACHINE_ID.to_string()},
+							"leases": [{
+								"id": SEAT.to_string(),
+								"region": "ams",
+								"mode": "paid",
+								"feeds": "complete",
+								"started_at": (now() - 60).to_string(),
+								"moved_from_machine": null,
+								"sender": sender_str,
+								"port": data_port
+							}]
+						}),
+					);
+				}
+				"/korona/v1/liaison/keys" => {
+					let p = ph_s.load(Ordering::Relaxed);
+					let b: Value =
+						serde_json::from_str(&body).unwrap_or(json!({}));
+					if p == 0 {
+						write_http_json(
+							&mut stream,
+							200,
+							&json!({
+								"ok": true,
+								"seat": SEAT,
+								"period": 1,
+								"period_ends": now() + 1,
+								"keys": keys_for(1),
+								"check": mini_check_prog(nonce1)
+							}),
+						);
+					} else if p == 1 {
+						// Overdue 403 WITHOUT "check" field!
+						c403_s.fetch_add(1, Ordering::Relaxed);
+						write_http_json(
+							&mut stream,
+							403,
+							&json!({
+								"ok": false,
+								"error": "No keys while the lease is overdue."
+							}),
+						);
+					} else {
+						// Site green again, DB rotated away from nonce1 to nonce2,
+						// only issues nonce2 if client dropped stale nonce1 (or on 403 without check).
+						let got_nonce = b
+							.get("check_answer")
+							.and_then(|a| a.get("nonce"))
+							.and_then(Value::as_str);
+						if got_nonce == Some(nonce2) {
+							per_s.store(2, Ordering::Relaxed);
+							write_http_json(
+								&mut stream,
+								200,
+								&json!({
+									"ok": true,
+									"seat": SEAT,
+									"period": 2,
+									"period_ends": now() + 300,
+									"keys": keys_for(2),
+									"check": mini_check_prog(nonce2)
+								}),
+							);
+						} else if got_nonce.is_none() {
+							write_http_json(
+								&mut stream,
+								403,
+								&json!({
+									"ok": false,
+									"error": "Missing build check answer.",
+									"check": mini_check_prog(nonce2)
+								}),
+							);
+						} else {
+							write_http_json(
+								&mut stream,
+								403,
+								&json!({
+									"ok": false,
+									"error": "Check nonce mismatch or replay."
+								}),
+							);
+						}
+					}
+				}
+				_ => write_http_json(&mut stream, 404, &json!({"ok": false})),
+			}
+		}
+	});
+
+	let key = machine();
+	state::save(
+		&d,
+		&MachineState {
+			site: url.clone(),
+			seed: key.seed_b64(),
+			pubkey: key.pubkey_b64(),
+			machine_id: Some(MACHINE_ID),
+		},
+	)
+	.unwrap();
+	let (complete_out, complete_addr) = output();
+	let mut cfg = Config::new(&url, &d);
+	cfg.outputs.insert(
+		"ams".into(),
+		Outputs { leader: None, complete: Some(complete_addr) },
+	);
+	cfg.allow_loopback_sender = true;
+	cfg.keepalive = Duration::from_millis(200);
+	cfg.status_every = Duration::from_millis(100);
+	cfg.me_every = Duration::from_millis(200);
+	let run_cfg = cfg.clone();
+	let dh = thread::spawn(move || {
+		let _ = daemon::run(&run_cfg);
+	});
+
+	assert!(wait_until(|| sender.keepalives.load(Ordering::Relaxed) >= 1, 8));
+	phase.store(1, Ordering::Relaxed);
+	assert!(
+		wait_until(|| calls_in_403.load(Ordering::Relaxed) >= 1, 8),
+		"first overdue 403 never arrived"
+	);
+	let first_403_count = calls_in_403.load(Ordering::Relaxed);
+	thread::sleep(Duration::from_millis(3800));
+	let during_403 = calls_in_403.load(Ordering::Relaxed) - first_403_count;
+	assert_eq!(
+		during_403, 0,
+		"lane with no keys polled {during_403} extra times inside 3.8 s (must wait 5 s)"
+	);
+
+	// Now green again: must recover alone from checkless 403 without restart.
+	phase.store(2, Ordering::Relaxed);
+	assert!(
+		wait_until(|| period_now.load(Ordering::Relaxed) == 2, 14),
+		"lane never recovered from 403 without check"
+	);
+	// Wait for status.json to reflect period 2 and decrypt a period-2 packet.
+	assert!(wait_until(
+		|| {
+			fs::read_to_string(&cfg.status_file)
+				.ok()
+				.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+				.and_then(|v| v["lanes"][0]["key_period"].as_u64())
+				== Some(2)
+		},
+		4
+	));
+	let peer = sender.peer.lock().unwrap().unwrap();
+	let k2 = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 2));
+	let head = Header {
+		period: 2,
+		feed: wire::COMPLETE,
+		boot_salt: BOOT,
+		seq: 1,
+	};
+	let mut pkt = Vec::new();
+	let len = wire::seal(&k2, &head, &shred(512), &mut pkt).unwrap();
+	sender
+		.sock
+		.send_to(&pkt[..len], SocketAddr::new(peer.ip(), data_port))
+		.unwrap();
+	complete_out
+		.set_read_timeout(Some(Duration::from_secs(3)))
+		.unwrap();
+	let mut rbuf = vec![0u8; 1024];
+	let n = complete_out.recv(&mut rbuf).expect("period 2 packet must open");
+	assert_eq!(&rbuf[..n], shred(512).as_slice());
+
+	cfg.stop.store(true, Ordering::Relaxed);
+	sender.stop.store(true, Ordering::Relaxed);
+	let _ = dh.join();
+}
+
+#[test]
+fn test_l3_paid_wins_when_region_has_paid_and_primed_leases() {
+	let d = dir("l3-paid-wins");
+	let sender = fake_sender();
+	let data_port = free_port(false);
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let sender_str = sender.addr.to_string();
+	thread::spawn(move || {
+		for stream in listener.incoming().flatten() {
+			let mut stream = stream;
+			let Some((_, path, _)) = read_http_req(&mut stream) else {
+				write_http_json(&mut stream, 401, &json!({"ok": false}));
+				continue;
+			};
+			match path.as_str() {
+				"/korona/v1/liaison/me" => write_http_json(
+					&mut stream,
+					200,
+					&json!({
+						"ok": true,
+						"machine": {"id": MACHINE_ID.to_string()},
+						"leases": [
+							{
+								"id": "6",
+								"region": "ams",
+								"mode": "primed",
+								"feeds": "both",
+								"started_at": (now() - 120).to_string(),
+								"moved_from_machine": null,
+								"sender": sender_str,
+								"port": 0
+							},
+							{
+								"id": SEAT.to_string(),
+								"region": "ams",
+								"mode": "paid",
+								"feeds": "complete",
+								"started_at": (now() - 60).to_string(),
+								"moved_from_machine": null,
+								"sender": sender_str,
+								"port": data_port
+							},
+							{
+								"id": "9",
+								"region": "ams",
+								"mode": "primed",
+								"feeds": "both",
+								"started_at": (now() - 10).to_string(),
+								"moved_from_machine": null,
+								"sender": sender_str,
+								"port": 0
+							}
+						]
+					}),
+				),
+				"/korona/v1/liaison/keys" => write_http_json(
+					&mut stream,
+					200,
+					&json!({
+						"ok": true,
+						"seat": SEAT,
+						"period": 1,
+						"period_ends": now() + 300,
+						"keys": keys_for(1)
+					}),
+				),
+				_ => write_http_json(&mut stream, 404, &json!({"ok": false})),
+			}
+		}
+	});
+
+	let key = machine();
+	state::save(
+		&d,
+		&MachineState {
+			site: url.clone(),
+			seed: key.seed_b64(),
+			pubkey: key.pubkey_b64(),
+			machine_id: Some(MACHINE_ID),
+		},
+	)
+	.unwrap();
+	let (_complete_out, complete_addr) = output();
+	let mut cfg = Config::new(&url, &d);
+	cfg.outputs.insert(
+		"ams".into(),
+		Outputs { leader: None, complete: Some(complete_addr) },
+	);
+	cfg.allow_loopback_sender = true;
+	cfg.status_every = Duration::from_millis(100);
+	let run_cfg = cfg.clone();
+	let dh = thread::spawn(move || {
+		let _ = daemon::run(&run_cfg);
+	});
+
+	assert!(wait_until(|| cfg.status_file.exists(), 8));
+	let st: Value =
+		serde_json::from_str(&fs::read_to_string(&cfg.status_file).unwrap())
+			.unwrap();
+	let lanes = st["lanes"].as_array().unwrap();
+	cfg.stop.store(true, Ordering::Relaxed);
+	sender.stop.store(true, Ordering::Relaxed);
+	let _ = dh.join();
+
+	assert_eq!(lanes.len(), 1, "expected 1 ams lane (paid wins), got {lanes:?}");
+	assert_eq!(lanes[0]["mode"], "paid");
+	assert_eq!(lanes[0]["lease"], SEAT);
+}
+
+#[test]
+fn test_l5_unknown_period_asks_at_most_every_five_seconds_and_service_mode_0700() {
+	let unit_path = concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/deploy/syndicate-liaison.service"
+	);
+	let unit = fs::read_to_string(unit_path).unwrap();
+	assert!(
+		unit.lines().any(|l| l.trim() == "StateDirectoryMode=0700"),
+		"service file missing StateDirectoryMode=0700"
+	);
+
+	let mut rig = Rig::new("l5-unknown-rate");
+	rig.run();
+	rig.handshake();
+	let before = rig.site.key_calls.load(Ordering::Relaxed);
+
+	// First unknown-period packet triggers one refresh.
+	rig.send_data(77, "complete", 1, &shred(128));
+	assert!(rig.wait_for(
+		|| rig.site.key_calls.load(Ordering::Relaxed) == before + 1,
+		6
+	));
+	let after_first = rig.site.key_calls.load(Ordering::Relaxed);
+
+	// Flood unknown-period packets for 3.6 s: must trigger ZERO additional /keys calls.
+	for i in 0..18u64 {
+		rig.send_data(78 + (i as u32), "complete", 2 + i, &shred(128));
+		thread::sleep(Duration::from_millis(200));
+	}
+	let calls_after_flood = rig.site.key_calls.load(Ordering::Relaxed);
+	rig.stop();
+	assert_eq!(
+		calls_after_flood, after_first,
+		"unknown-period flood triggered {} extra /keys calls inside 3.6 s",
+		calls_after_flood - after_first
+	);
+}
+
+#[test]
+fn test_l6_control_socket_follows_sender_and_source_ip_change_without_steady_gap() {
+	let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+	let alt_ip = match probe.connect("192.0.2.1:80") {
+		Ok(()) if !probe.local_addr().unwrap().ip().is_loopback() => {
+			probe.local_addr().unwrap().ip()
+		}
+		_ => "127.0.0.2".parse().unwrap(),
+	};
+	let mut rig = Rig::new("l6-ctrl-follow");
+	rig.run();
+	rig.handshake();
+	assert_eq!(rig.peer().ip().to_string(), "127.0.0.1");
+	rig.send_data(1, "complete", 1, &shred(300));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(300));
+
+	// Steady state across several /me polls: no extra HELLOs or socket resets.
+	let hellos_before = rig.sender.hellos.load(Ordering::Relaxed);
+	thread::sleep(Duration::from_millis(550));
+	assert_eq!(
+		rig.sender.hellos.load(Ordering::Relaxed),
+		hellos_before,
+		"control socket reset while nothing changed"
+	);
+	rig.send_data(1, "complete", 2, &shred(300));
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(300));
+
+	// Switch /me sender to sender2 on alt_ip (changing both sender addr and route source IP).
+	let sender2 = fake_sender_at(&format!("{alt_ip}:0"));
+	*rig.site.sender.lock().unwrap() = sender2.addr.to_string();
+	assert!(
+		rig.wait_for(|| sender2.keepalives.load(Ordering::Relaxed) >= 1, 6),
+		"control socket never switched to new sender {}",
+		sender2.addr
+	);
+	assert!(
+		rig.wait_for(
+			|| rig.lane()["sender"].as_str() == Some(&sender2.addr.to_string()),
+			4
+		),
+		"status.json sender did not update"
+	);
+	assert_eq!(sender2.bad_sig.load(Ordering::Relaxed), 0);
+	let peer2 = sender2.peer.lock().unwrap().unwrap();
+	if !alt_ip.is_loopback() {
+		assert_eq!(
+			peer2.ip(),
+			alt_ip,
+			"control socket remained pinned to old source IP 127.0.0.1"
+		);
+	}
+	let port = rig.site.port.load(Ordering::Relaxed);
+	let k1 = wire::key_of(&wire::key_bytes(&master(), SEAT, "complete", 1));
+	let head = Header {
+		period: 1,
+		feed: wire::COMPLETE,
+		boot_salt: BOOT,
+		seq: 3,
+	};
+	let mut pkt = Vec::new();
+	let len = wire::seal(&k1, &head, &shred(320), &mut pkt).unwrap();
+	sender2
+		.sock
+		.send_to(&pkt[..len], SocketAddr::new(peer2.ip(), port))
+		.unwrap();
+	assert_eq!(rig.got(rig.out(1)).unwrap(), shred(320));
+	sender2.stop.store(true, Ordering::Relaxed);
+	rig.stop();
+}
+
+#[test]
+fn three_paid_regions_report_every_window_and_one_overdue_region_recovers_alone()
+{
+	let d = dir("three-regions-overdue-recovery");
+	let regs = [("ams", 71u64), ("fra", 72u64), ("ny", 73u64)];
+	let senders = [fake_sender(), fake_sender(), fake_sender()];
+	let data_ports = [free_port(false), free_port(false), free_port(false)];
+	let outs = [output(), output(), output()];
+
+	struct RegSite {
+		seat: u64,
+		sender: String,
+		port: u16,
+		period: AtomicU64,
+		ends: AtomicI64,
+		overdue: AtomicBool,
+		check_nonce: Mutex<Option<String>>,
+		nonce_seq: AtomicU64,
+		chain: Mutex<Vec<String>>,
+		reports: AtomicU64,
+	}
+
+	let reg_map: Arc<std::collections::HashMap<String, RegSite>> = Arc::new(
+		regs.iter()
+			.enumerate()
+			.map(|(i, (r, seat))| {
+				(
+					r.to_string(),
+					RegSite {
+						seat: *seat,
+						sender: senders[i].addr.to_string(),
+						port: data_ports[i],
+						period: AtomicU64::new(1),
+						ends: AtomicI64::new(now() + 2),
+						overdue: AtomicBool::new(false),
+						check_nonce: Mutex::new(None),
+						nonce_seq: AtomicU64::new(0),
+						chain: Mutex::new(Vec::new()),
+						reports: AtomicU64::new(0),
+					},
+				)
+			})
+			.collect(),
+	);
+
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let url = format!("http://{}", listener.local_addr().unwrap());
+	let site_regs = reg_map.clone();
+	thread::spawn(move || {
+		for stream in listener.incoming().flatten() {
+			let mut stream = stream;
+			let Some((_, path, body)) = read_http_req(&mut stream) else {
+				write_http_json(&mut stream, 401, &json!({"ok": false}));
+				continue;
+			};
+			match path.as_str() {
+				"/korona/v1/liaison/me" => {
+					let mut leases = Vec::new();
+					for (r, _) in [
+						("ams", 71u64),
+						("fra", 72u64),
+						("ny", 73u64),
+					] {
+						let st = &site_regs[r];
+						leases.push(json!({
+							"id": st.seat.to_string(),
+							"region": r,
+							"mode": "paid",
+							"feeds": "complete",
+							"started_at": (now() - 60).to_string(),
+							"moved_from_machine": null,
+							"sender": st.sender,
+							"port": st.port
+						}));
+					}
+					write_http_json(
+						&mut stream,
+						200,
+						&json!({
+							"ok": true,
+							"machine": {"id": MACHINE_ID.to_string()},
+							"leases": leases
+						}),
+					);
+				}
+				"/korona/v1/liaison/report" => {
+					let b: Value =
+						serde_json::from_str(&body).unwrap_or(json!({}));
+					let r = b["region"].as_str().unwrap_or("");
+					let Some(st) = site_regs.get(r) else {
+						write_http_json(
+							&mut stream,
+							400,
+							&json!({"ok": false, "error": "bad region"}),
+						);
+						continue;
+					};
+					let Some(entry_val) = b.get("entry") else {
+						write_http_json(
+							&mut stream,
+							400,
+							&json!({"ok": false, "error": "no entry"}),
+						);
+						continue;
+					};
+					let Some(e) = Entry::load(entry_val) else {
+						write_http_json(
+							&mut stream,
+							400,
+							&json!({"ok": false, "error": "bad entry"}),
+						);
+						continue;
+					};
+					let mut ch = st.chain.lock().unwrap();
+					if ch.contains(&e.hash) {
+						write_http_json(
+							&mut stream,
+							409,
+							&json!({"ok": false, "error": "already recorded"}),
+						);
+						continue;
+					}
+					if e.prev != ch.last().map(String::as_str).unwrap_or("") {
+						write_http_json(
+							&mut stream,
+							409,
+							&json!({"ok": false, "error": "chain broken"}),
+						);
+						continue;
+					}
+					ch.push(e.hash.clone());
+					st.reports.fetch_add(1, Ordering::Relaxed);
+					st.overdue.store(false, Ordering::Relaxed);
+					write_http_json(
+						&mut stream,
+						200,
+						&json!({"ok": true, "verdict": "green", "seq": e.seq}),
+					);
+				}
+				"/korona/v1/liaison/keys" => {
+					let b: Value =
+						serde_json::from_str(&body).unwrap_or(json!({}));
+					let r = b["region"].as_str().unwrap_or("");
+					let Some(st) = site_regs.get(r) else {
+						write_http_json(
+							&mut stream,
+							400,
+							&json!({"ok": false, "error": "bad region"}),
+						);
+						continue;
+					};
+					if let Some(entry_val) = b.get("report") {
+						if let Some(e) = Entry::load(entry_val) {
+							let mut ch = st.chain.lock().unwrap();
+							if !ch.contains(&e.hash)
+								&& e.prev
+									== ch
+										.last()
+										.map(String::as_str)
+										.unwrap_or("")
+							{
+								ch.push(e.hash.clone());
+								st.reports.fetch_add(1, Ordering::Relaxed);
+								st.overdue.store(false, Ordering::Relaxed);
+							}
+						}
+					}
+					let seq = st.nonce_seq.fetch_add(1, Ordering::Relaxed) + 1;
+					let next_nonce = format!("{:064x}", st.seat * 10_000 + seq);
+					let next_prog = mini_check_prog(&next_nonce);
+					let want = st.check_nonce.lock().unwrap().clone();
+					let got = b
+						.get("check_answer")
+						.and_then(|a| a.get("nonce"))
+						.and_then(Value::as_str)
+						.map(str::to_string);
+					*st.check_nonce.lock().unwrap() = Some(next_nonce);
+					if want.is_none() || got != want {
+						write_http_json(
+							&mut stream,
+							403,
+							&json!({
+								"ok": false,
+								"error": "Missing build check answer.",
+								"check": next_prog
+							}),
+						);
+						continue;
+					}
+					if now() >= st.ends.load(Ordering::Relaxed) {
+						st.period.fetch_add(1, Ordering::Relaxed);
+						st.ends.store(now() + 2, Ordering::Relaxed);
+					}
+					if st.overdue.load(Ordering::Relaxed) {
+						write_http_json(
+							&mut stream,
+							403,
+							&json!({
+								"ok": false,
+								"error": "No keys while the lease is overdue.",
+								"check": next_prog
+							}),
+						);
+						continue;
+					}
+					let per = st.period.load(Ordering::Relaxed) as u32;
+					let k = b64(&wire::key_bytes(
+						&master(),
+						st.seat,
+						"complete",
+						per,
+					));
+					write_http_json(
+						&mut stream,
+						200,
+						&json!({
+							"ok": true,
+							"seat": st.seat,
+							"period": per,
+							"period_ends": st.ends.load(Ordering::Relaxed),
+							"keys": {"complete": k},
+							"check": next_prog
+						}),
+					);
+				}
+				_ => write_http_json(&mut stream, 404, &json!({"ok": false})),
+			}
+		}
+	});
+
+	let key = machine();
+	state::save(
+		&d,
+		&MachineState {
+			site: url.clone(),
+			seed: key.seed_b64(),
+			pubkey: key.pubkey_b64(),
+			machine_id: Some(MACHINE_ID),
+		},
+	)
+	.unwrap();
+
+	let mut cfg = Config::new(&url, &d);
+	for (i, (r, _)) in regs.iter().enumerate() {
+		cfg.outputs.insert(
+			(*r).into(),
+			Outputs { leader: None, complete: Some(outs[i].1) },
+		);
+		outs[i]
+			.0
+			.set_read_timeout(Some(Duration::from_secs(3)))
+			.unwrap();
+	}
+	cfg.allow_loopback_sender = true;
+	cfg.keepalive = Duration::from_millis(200);
+	cfg.status_every = Duration::from_millis(100);
+	cfg.me_every = Duration::from_millis(200);
+	cfg.key_prefetch = Duration::ZERO;
+
+	let feed = Feed::new("on");
+	let run_cfg = cfg.clone();
+	let run_feed = feed.clone();
+	let dh = thread::spawn(move || {
+		let _ = daemon::run_with(&run_cfg, Some(run_feed));
+	});
+
+	// Wait for all 3 regions to complete handshake and bind DATA ports.
+	for (i, snd) in senders.iter().enumerate() {
+		assert!(
+			wait_until(
+				|| snd.keepalives.load(Ordering::Relaxed) >= 1,
+				8
+			),
+			"region {i} never sent keepalive"
+		);
+	}
+	assert!(wait_until(
+		|| {
+			fs::read_to_string(&cfg.status_file)
+				.ok()
+				.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+				.and_then(|v| {
+					let arr = v["lanes"].as_array()?;
+					(arr.len() == 3
+						&& arr.iter().all(|l| {
+							l["port"].as_u64().unwrap_or(0) > 0
+								&& l["key_period"].as_u64().unwrap_or(0) >= 1
+						}))
+					.then_some(())
+				})
+				.is_some()
+		},
+		8
+	));
+
+	let deliver_ok = |idx: usize, reg: &str, seq: u64| -> bool {
+		let st = &reg_map[reg];
+		let per = st.period.load(Ordering::Relaxed) as u32;
+		let peer = senders[idx].peer.lock().unwrap().unwrap();
+		let k = wire::key_of(&wire::key_bytes(&master(), st.seat, "complete", per));
+		let head = Header {
+			period: per,
+			feed: wire::COMPLETE,
+			boot_salt: BOOT,
+			seq,
+		};
+		let mut pkt = Vec::new();
+		let want = shred(400 + idx);
+		let len = wire::seal(&k, &head, &want, &mut pkt).unwrap();
+		senders[idx]
+			.sock
+			.send_to(&pkt[..len], SocketAddr::new(peer.ip(), st.port))
+			.unwrap();
+		let mut rbuf = vec![0u8; 1024];
+		outs[idx]
+			.0
+			.recv(&mut rbuf)
+			.map(|n| &rbuf[..n] == want.as_slice())
+			.unwrap_or(false)
+	};
+
+	// Window 1 and Window 2: all 3 regions report both windows and relay DATA.
+	for w in 1..=2 {
+		feed.give(window(w));
+		assert!(
+			wait_until(
+				|| ["ams", "fra", "ny"]
+					.iter()
+					.all(|r| reg_map[*r].reports.load(Ordering::Relaxed) == w as u64),
+				6
+			),
+			"not all 3 regions reported window {w}"
+		);
+		for (i, (r, _)) in regs.iter().enumerate() {
+			assert!(deliver_ok(i, r, w as u64), "{r} failed DATA at window {w}");
+		}
+	}
+
+	// Mark fra overdue and force fra's period to expire so fra loses keys on rollover,
+	// while ams and ny keep rolling periods and delivering DATA uninterrupted.
+	reg_map["fra"].overdue.store(true, Ordering::Relaxed);
+	reg_map["fra"].ends.store(now() - 1, Ordering::Relaxed);
+	assert!(
+		wait_until(
+			|| {
+				fs::read_to_string(&cfg.status_file)
+					.ok()
+					.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+					.and_then(|v| {
+						v["lanes"]
+							.as_array()?
+							.iter()
+							.find(|l| l["region"] == "fra")?["keys_error"]
+							.as_str()
+							.map(|e| e.contains("overdue"))
+					})
+					== Some(true)
+			},
+			8
+		),
+		"fra never saw overdue refusal"
+	);
+
+	// While fra is overdue, ams and ny roll to a new period and never stop delivering.
+	for (i, r) in [(0usize, "ams"), (2usize, "ny")] {
+		let old_p = reg_map[r].period.load(Ordering::Relaxed);
+		reg_map[r].ends.store(now() - 1, Ordering::Relaxed);
+		assert!(
+			wait_until(
+				|| {
+					fs::read_to_string(&cfg.status_file)
+						.ok()
+						.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+						.and_then(|v| {
+							v["lanes"]
+								.as_array()?
+								.iter()
+								.find(|l| l["region"] == r)?["key_period"]
+								.as_u64()
+						})
+						.unwrap_or(0)
+						> old_p
+				},
+				8
+			),
+			"{r} failed to roll period while fra was overdue"
+		);
+		assert!(deliver_ok(i, r, 10), "{r} stopped delivering while fra was overdue");
+	}
+
+	// Window 3 closes -> all 3 report window 3 -> fra clears overdue and recovers keys alone!
+	let fra_old_p = reg_map["fra"].period.load(Ordering::Relaxed);
+	reg_map["fra"].ends.store(now() - 1, Ordering::Relaxed);
+	feed.give(window(3));
+	assert!(
+		wait_until(
+			|| ["ams", "fra", "ny"]
+				.iter()
+				.all(|r| reg_map[*r].reports.load(Ordering::Relaxed) == 3),
+			6
+		),
+		"not all 3 regions reported window 3"
+	);
+	assert!(
+		wait_until(
+			|| {
+				fs::read_to_string(&cfg.status_file)
+					.ok()
+					.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+					.and_then(|v| {
+						let l = v["lanes"]
+							.as_array()?
+							.iter()
+							.find(|l| l["region"] == "fra")?;
+						(l["keys_error"].as_str() == Some("")
+							&& l["key_period"].as_u64().unwrap_or(0) >= fra_old_p)
+							.then_some(())
+					})
+					.is_some()
+			},
+			10
+		),
+		"fra did not recover keys alone after window 3"
+	);
+
+	// Window 4: all 3 regions report window 4 and all 3 deliver DATA!
+	feed.give(window(4));
+	assert!(
+		wait_until(
+			|| ["ams", "fra", "ny"]
+				.iter()
+				.all(|r| reg_map[*r].reports.load(Ordering::Relaxed) == 4),
+			6
+		),
+		"not all 3 regions reported window 4"
+	);
+	for (i, (r, _)) in regs.iter().enumerate() {
+		assert!(deliver_ok(i, r, 20), "{r} failed DATA after fra recovery");
+	}
+
+	cfg.stop.store(true, Ordering::Relaxed);
+	for s in &senders {
+		s.stop.store(true, Ordering::Relaxed);
+	}
+	let _ = dh.join();
 }

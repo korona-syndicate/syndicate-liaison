@@ -27,8 +27,10 @@ pub const KEEPALIVE_SECS: u64 = 5;
 pub const ACK_STOP_SECS: u64 = 15;
 // While no COOKIE has arrived, the HELLO goes out this often.
 pub const HELLO_RETRY_SECS: u64 = 2;
-// A key fetch is never more often than this, whatever asked for it (11).
+// A key fetch is never more often than this; a lane with no keys or an unknown
+// packet period waits KEY_RETRY_MIN between requests (11).
 pub const KEY_FETCH_MIN: Duration = Duration::from_secs(1);
+pub const KEY_RETRY_MIN: Duration = Duration::from_secs(5);
 /// How long before a period ends the next period's keys are fetched (inside the site's 60 s
 /// next-key window, R6: site/korona-liaison/lib.php,
 /// KORONA_LIAISON_NEXT_KEY_WINDOW).
@@ -88,13 +90,10 @@ pub struct Config {
 	// counters. Off by default: a test run must not attach anything to the host's interfaces.
 	pub egress: bool,
 	pub egress_mode: crate::egress::Mode,
-    // Stage 4b: the window clock (NOTES-4-egress.md F: 300 s, closed at a
-    // random moment inside
-    // it) and how long a primed batch waits before it is uploaded. A test may
-    // shrink the window.
+	// Stage 4b: the window clock (NOTES-4-egress.md F: 300 s, closed at a
+	// random moment inside it). A test may shrink the window.
 	pub window_secs: u32,
 	pub window_jitter: u32,
-	pub report_upload: Duration,
 }
 
 impl Config {
@@ -108,8 +107,7 @@ impl Config {
 			stop: Arc::new(AtomicBool::new(false)), egress: false,
 			egress_mode: crate::egress::Mode::Auto,
 			window_secs: crate::egress::WINDOW_SECS as u32,
-			window_jitter: crate::egress::WINDOW_JITTER as u32,
-			report_upload: crate::report::UPLOAD_EVERY }
+			window_jitter: crate::egress::WINDOW_JITTER as u32 }
 	}
 
 	fn outputs_for(&self, region: &str) -> Outputs {
@@ -376,9 +374,22 @@ fn leases(me: &Value, cfg: &Config) -> Result<Vec<Lease>, String> {
 		let feeds = row.get("feeds").and_then(Value::as_str)
 			.unwrap_or("both").to_string();
 		let port = if mode == "paid" { port_of(row) } else { 0 };
-		out.push(Lease { id: id_of(row, "id"),
-			region: region.to_string(), mode: mode.to_string(),
-			feeds, sender, port });
+		let cand = Lease {
+			id: id_of(row, "id"),
+			region: region.to_string(),
+			mode: mode.to_string(),
+			feeds,
+			sender,
+			port,
+		};
+		if let Some(pos) = out.iter().position(|l: &Lease| l.region == region) {
+			if out[pos].mode == "paid" && mode != "paid" {
+				continue;
+			}
+			out[pos] = cand;
+		} else {
+			out.push(cand);
+		}
 	}
 	Ok(out)
 }
@@ -397,6 +408,7 @@ struct KeySet {
 	cur: [Option<[u8; 32]>; 2],
 	next: [Option<[u8; 32]>; 2],
 	fetched_at: i64,
+	attempted_at: Option<Instant>,
 	error: String,
 	pending_check: Option<Value>,
 }
@@ -405,6 +417,7 @@ struct KeySet {
 struct Keys {
 	set: Arc<Mutex<KeySet>>,
 	refresh: Arc<AtomicBool>,
+	unknown_refresh: Arc<AtomicBool>,
 	// The packet loop reads this instead of the lock: a new key set is one atomic load away
 	// from the loop, and the loop never takes the mutex when nothing changed.
 	generation: Arc<AtomicU64>,
@@ -412,9 +425,12 @@ struct Keys {
 
 impl Keys {
 	fn new() -> Self {
-		Self { set: Arc::new(Mutex::new(KeySet::default())),
+		Self {
+			set: Arc::new(Mutex::new(KeySet::default())),
 			refresh: Arc::new(AtomicBool::new(false)),
-			generation: Arc::new(AtomicU64::new(0)) }
+			unknown_refresh: Arc::new(AtomicBool::new(false)),
+			generation: Arc::new(AtomicU64::new(0)),
+		}
 	}
 }
 
@@ -442,6 +458,7 @@ fn fetch(
 ) {
 	// R6, C77: every key request carries the latest signed report entry and
 	// the answer to the previous server check program (run outside locks).
+	keys.unknown_refresh.store(false, Ordering::Relaxed);
 	let report = chain.lock().unwrap().newest_unsent();
 	let pending = { keys.set.lock().unwrap().pending_check.clone() };
 	let check_answer = pending
@@ -462,6 +479,7 @@ fn fetch(
 				answer.get("check").filter(|v| v.is_object()).cloned();
 			let mut set = keys.set.lock().unwrap();
 			set.pending_check = next_check;
+			set.attempted_at = Some(Instant::now());
 			match cur {
 				Some(cur) => {
 					let new_period = answer
@@ -500,8 +518,12 @@ fn fetch(
 			if next_check.is_some() {
 				set.pending_check = next_check;
 				retry_check = true;
+			} else if err.status == 403 {
+				set.pending_check = None;
+				retry_check = true;
 			}
 			set.error = err.message;
+			set.attempted_at = Some(Instant::now());
 		}
 	}
 	keys.refresh.store(retry_check, Ordering::Relaxed);
@@ -537,10 +559,9 @@ fn keys_loop(job: KeyJob, keys: Keys, chain: Arc<Mutex<crate::report::Chain>>,
 		}
 	};
 	let client = Client::new(target, key, Some(job.id));
-	let mut last =
-		(keys.generation.load(Ordering::Acquire) > 0).then(Instant::now);
+	let mut last_unknown = Option::<Instant>::None;
 	while !stop.load(Ordering::Relaxed) {
-		let due = {
+		let (sched_due, unknown_due, min_gap, attempted) = {
 			let mut set = keys.set.lock().unwrap();
 			if set.prev_until.is_some_and(|until| Instant::now() >= until) {
 				set.prev_period = None;
@@ -552,14 +573,27 @@ fn keys_loop(job: KeyJob, keys: Keys, chain: Arc<Mutex<crate::report::Chain>>,
 			// The site offers the next period's keys only in the last 60 s of a period
 			// (R6). Fetch them inside that window, 45 s before the end, so the first packet
 			// of the new period already opens: the sender never re-sends a shred.
-			let early = set.ends != 0 && set.next_period.is_none()
+			let early = set.ends != 0
+				&& set.next_period.is_none()
 				&& now() >= set.ends - job.prefetch.as_secs() as i64;
-			set.fetched_at == 0 || (set.ends != 0 && now() >= set.ends) || early
-				|| keys.refresh.load(Ordering::Relaxed)
+			let no_keys = set.fetched_at == 0 || !set.error.is_empty();
+			let sched = set.fetched_at == 0
+				|| (set.ends != 0 && now() >= set.ends)
+				|| early
+				|| keys.refresh.load(Ordering::Relaxed);
+			let unk = keys.unknown_refresh.load(Ordering::Relaxed)
+				&& last_unknown
+					.is_none_or(|at| at.elapsed() >= KEY_RETRY_MIN);
+			let gap = if no_keys { KEY_RETRY_MIN } else { KEY_FETCH_MIN };
+			(sched, unk, gap, set.attempted_at)
 		};
-		if due && last.is_none_or(|at| at.elapsed() >= KEY_FETCH_MIN) {
+		if (sched_due || unknown_due)
+			&& attempted.is_none_or(|at| at.elapsed() >= min_gap)
+		{
+			if unknown_due || keys.unknown_refresh.load(Ordering::Relaxed) {
+				last_unknown = Some(Instant::now());
+			}
 			fetch(&client, &job.region, &keys, &chain);
-			last = Some(Instant::now());
 		}
 		thread::sleep(Duration::from_millis(200));
 	}
@@ -613,10 +647,8 @@ struct Lane {
 	machine: u64,
 	key: Machine,
 	feeds: [bool; 2],
-	// A paid lane has a control socket to the sender; a primed lane has none.
-	ctrl: Option<UdpSocket>,
-	sender: String,
-	sender_v6: bool,
+	// Live sender address from /me, applied without restart.
+	sender: Mutex<Option<SocketAddr>>,
 	// Single saved DATA port from /me, applied live without restart (C69, C73).
 	want_port: AtomicU16,
 	bound_port: AtomicU16,
@@ -636,26 +668,62 @@ struct Lane {
 
 struct DataWorker {
 	port: u16,
+	v6: bool,
 	stop: Arc<AtomicBool>,
 	handle: JoinHandle<()>,
 }
 
-fn send_hello(lane: &Lane) {
-	let hello = wire::hello(lane.lease as u64, lane.machine);
-	if lane.ctrl.as_ref().unwrap().send(&hello).is_ok() {
-		lane.counters.hellos.fetch_add(1, Ordering::Relaxed);
+fn bind_ctrl(region: &str, v6: bool) -> Result<UdpSocket, String> {
+	let bind = if v6 { "[::]:0" } else { "0.0.0.0:0" };
+	let sock =
+		UdpSocket::bind(bind).map_err(|e| format!("{region}: {e}"))?;
+	set_rcvtimeo(&sock, RECV_TIMEOUT)?;
+	Ok(sock)
+}
+
+fn canon_ip(ip: IpAddr) -> IpAddr {
+	match ip {
+		IpAddr::V6(v6) => {
+			v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4)
+		}
+		v4 => v4,
 	}
 }
 
-fn send_keepalive(lane: &Lane, cookie: &wire::Cookie, at: &mut Option<Instant>) {
-	let ts = now().max(0) as u64;
-	let packet = wire::keepalive(
-		&lane.key, lane.lease as u64, ts, cookie.bucket, &cookie.cookie);
-	if lane.ctrl.as_ref().unwrap().send(&packet).is_ok() {
-		*at = Some(Instant::now());
-		lane.keepalive_sent.store(true, Ordering::Relaxed);
-		lane.counters.keepalives.fetch_add(1, Ordering::Relaxed);
+fn same_peer(a: SocketAddr, b: SocketAddr) -> bool {
+	a.port() == b.port() && canon_ip(a.ip()) == canon_ip(b.ip())
+}
+
+fn route_source_ip(peer: SocketAddr) -> Option<IpAddr> {
+	let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+	let sock = UdpSocket::bind(bind).ok()?;
+	sock.connect(peer).ok()?;
+	sock.local_addr().ok().map(|a| canon_ip(a.ip()))
+}
+
+fn sync_ctrl(
+	region: &str,
+	ctrl: &mut UdpSocket,
+	cur_sender: &mut SocketAddr,
+	cur_src: &mut Option<IpAddr>,
+	want_sender: SocketAddr,
+	live_src: Option<IpAddr>,
+) -> bool {
+	let sender_changed = !same_peer(*cur_sender, want_sender);
+	let src_changed =
+		live_src.is_some() && cur_src.is_some() && live_src != *cur_src;
+	if !sender_changed && !src_changed {
+		if cur_src.is_none() && live_src.is_some() {
+			*cur_src = live_src;
+		}
+		return false;
 	}
+	if let Ok(next) = bind_ctrl(region, want_sender.is_ipv6()) {
+		*ctrl = next;
+	}
+	*cur_sender = want_sender;
+	*cur_src = live_src.or_else(|| route_source_ip(want_sender));
+	true
 }
 
 fn sync_keys(cache: &mut KeyCache, keys: &Keys) {
@@ -699,9 +767,9 @@ fn data(lane: &Lane, cache: &mut KeyCache, buf: &mut [u8],
 		return;
 	}
 	let Some(key) = key_for(cache, head.period, feed) else {
-		// Unknown key period: ask the site once (11).
+		// Unknown key period: ask the site at most once every 5 s (11).
 		lane.counters.unknown_period.fetch_add(1, Ordering::Relaxed);
-		lane.keys.refresh.store(true, Ordering::Relaxed);
+		lane.keys.unknown_refresh.store(true, Ordering::Relaxed);
 		return;
 	};
 	let Some(len) = wire::open(key, buf) else {
@@ -736,10 +804,17 @@ fn data(lane: &Lane, cache: &mut KeyCache, buf: &mut [u8],
 	}
 }
 
-fn drive(lane: Arc<Lane>, cfg: Config) {
-	let ctrl = lane.ctrl.as_ref().expect("paid lane has a control socket");
+fn drive(
+	lane: Arc<Lane>,
+	mut ctrl: UdpSocket,
+	mut cur_sender: SocketAddr,
+	cfg: Config,
+) {
+	let mut cur_src = route_source_ip(cur_sender);
+	let mut next_src_probe = Instant::now() + Duration::from_secs(1);
 	let mut worker: Option<DataWorker> = None;
 	let mut seen_want = u16::MAX;
+	let mut seen_v6 = cur_sender.is_ipv6();
 	let mut retry_at = Option::<Instant>::None;
 	let mut cookie: Option<wire::Cookie> = None;
 	let mut cookie_at = Option::<Instant>::None;
@@ -749,11 +824,40 @@ fn drive(lane: Arc<Lane>, cfg: Config) {
 	let mut cbuf = [0u8; 64];
 
 	while !cfg.stop.load(Ordering::Relaxed) {
+		let want_sender = lane.sender.lock().unwrap().unwrap_or(cur_sender);
+		let probe_now = Instant::now();
+		let live_src = if !same_peer(cur_sender, want_sender)
+			|| probe_now >= next_src_probe
+		{
+			next_src_probe = probe_now + Duration::from_secs(1);
+			route_source_ip(want_sender)
+		} else {
+			cur_src
+		};
+		if sync_ctrl(
+			&lane.region,
+			&mut ctrl,
+			&mut cur_sender,
+			&mut cur_src,
+			want_sender,
+			live_src,
+		) {
+			cookie = None;
+			cookie_at = None;
+			last_ack = probe_now;
+			next_ka = probe_now;
+			next_hello = probe_now;
+		}
 		let want = lane.want_port.load(Ordering::Acquire);
+		let want_v6 = cur_sender.is_ipv6();
 		let due_retry = retry_at.is_some_and(|at| Instant::now() >= at);
-		if want != seen_want || due_retry {
+		if want != seen_want || want_v6 != seen_v6 || due_retry {
 			seen_want = want;
-			if worker.as_ref().is_some_and(|w| w.port != want) {
+			seen_v6 = want_v6;
+			if worker
+				.as_ref()
+				.is_some_and(|w| w.port != want || w.v6 != want_v6)
+			{
 				if let Some(old) = worker.take() {
 					old.stop.store(true, Ordering::Relaxed);
 					let _ = old.handle.join();
@@ -761,7 +865,7 @@ fn drive(lane: Arc<Lane>, cfg: Config) {
 			}
 			let mut err_text = String::new();
 			if want != 0 && worker.is_none() {
-				let addr = if lane.sender_v6 {
+				let addr = if want_v6 {
 					SocketAddr::from(([0u16; 8], want))
 				} else {
 					SocketAddr::from(([0, 0, 0, 0], want))
@@ -871,7 +975,12 @@ fn drive(lane: Arc<Lane>, cfg: Config) {
 									}
 								}
 							});
-							worker = Some(DataWorker { port: want, stop, handle });
+							worker = Some(DataWorker {
+								port: want,
+								v6: want_v6,
+								stop,
+								handle,
+							});
 						}
 						Err(e) => err_text = format!("{addr}: {e}"),
 					},
@@ -904,7 +1013,19 @@ fn drive(lane: Arc<Lane>, cfg: Config) {
 		}
 		if let Some(c) = &cookie {
 			if at >= next_ka {
-				send_keepalive(&lane, c, &mut last_ka_at);
+				let ts = now().max(0) as u64;
+				let packet = wire::keepalive(
+					&lane.key,
+					lane.lease as u64,
+					ts,
+					c.bucket,
+					&c.cookie,
+				);
+				if ctrl.send_to(&packet, cur_sender).is_ok() {
+					last_ka_at = Some(Instant::now());
+					lane.keepalive_sent.store(true, Ordering::Relaxed);
+					lane.counters.keepalives.fetch_add(1, Ordering::Relaxed);
+				}
 				next_ka = at + cfg.keepalive;
 			}
 		}
@@ -920,10 +1041,16 @@ fn drive(lane: Arc<Lane>, cfg: Config) {
 			_ => true,
 		};
 		if need_cookie && at >= next_hello {
-			send_hello(&lane);
+			let hello = wire::hello(lane.lease as u64, lane.machine);
+			if ctrl.send_to(&hello, cur_sender).is_ok() {
+				lane.counters.hellos.fetch_add(1, Ordering::Relaxed);
+			}
 			next_hello = at + Duration::from_secs(HELLO_RETRY_SECS);
 		}
-		if let Ok(len) = ctrl.recv(&mut cbuf) {
+		if let Ok((len, from)) = ctrl.recv_from(&mut cbuf) {
+			if !same_peer(from, cur_sender) {
+				continue;
+			}
 			if let Some(got) = wire::parse_cookie(&cbuf[..len]) {
 				if cookie.as_ref().is_none_or(|c| got.bucket >= c.bucket) {
 					if cookie.as_ref().is_none_or(|c| got.bucket > c.bucket) {
@@ -959,8 +1086,14 @@ fn status_value(lanes: &[Arc<Lane>], egress: Option<&crate::egress::Egress>,
 		let port = lane.bound_port.load(Ordering::Relaxed);
 		let bind_err = { lane.bind_error.lock().unwrap().clone() };
 		let rcvbuf = lane.rcvbuf.load(Ordering::Relaxed);
+		let sender = lane
+			.sender
+			.lock()
+			.unwrap()
+			.map(|a| a.to_string())
+			.unwrap_or_default();
 		json!({"region": lane.region, "mode": lane.mode, "lease": lane.lease,
-			"sender": lane.sender, "port": port,
+			"sender": sender, "port": port,
 			"bind_error": bind_err, "rcvbuf": rcvbuf,
 			"key_period": keys.period, "period_ends": keys.ends,
 			"keys_error": keys.error,
@@ -1026,6 +1159,13 @@ fn machine(state: &MachineState) -> Result<Machine, String> {
 }
 
 pub fn run(cfg: &Config) -> Result<(), String> {
+	run_with(cfg, None)
+}
+
+pub fn run_with(
+	cfg: &Config,
+	source: Option<Arc<dyn crate::egress::Source>>,
+) -> Result<(), String> {
 	install_stop();
 	let _ = crate::check::startup_hashes();
 	let Some(state) = state::load(&cfg.dir)? else {
@@ -1046,13 +1186,24 @@ pub fn run(cfg: &Config) -> Result<(), String> {
 	}
 	let mut lanes: Vec<Arc<Lane>> = Vec::new();
 	let mut threads: Vec<JoinHandle<()>> = Vec::new();
-	let egress = if cfg.egress {
-		let (egress, thread) = crate::egress::spawn(cfg.egress_mode, cfg.window_secs,
-			cfg.window_jitter, cfg.stop.clone());
+	let (egress, report_source): (
+		Option<Arc<crate::egress::Egress>>,
+		Option<Arc<dyn crate::egress::Source>>,
+	) = if let Some(src) = source {
+		(None, Some(src))
+	} else if cfg.egress {
+		let (eg, thread) = crate::egress::spawn(
+			cfg.egress_mode,
+			cfg.window_secs,
+			cfg.window_jitter,
+			cfg.stop.clone(),
+		);
 		threads.push(thread);
-		Some(Arc::new(egress))
+		let eg = Arc::new(eg);
+		let src: Arc<dyn crate::egress::Source> = eg.clone();
+		(Some(eg), Some(src))
 	} else {
-		None
+		(None, None)
 	};
 	let rows = crate::report::Rows::default();
 	for lease in leases {
@@ -1084,32 +1235,35 @@ pub fn run(cfg: &Config) -> Result<(), String> {
 			None
 		};
 		let out = [l_out, c_out];
-		// A paid lane opens a connected control socket to the sender; DATA
+		// A paid lane opens an unconnected control socket to the sender; DATA
 		// sockets bind saved per-feed ports inside drive(). A primed lane
 		// opens none: no seat, and the sender drops an unknown HELLO.
-		let (ctrl, sender, sender_v6) = if paid {
+		let ctrl_init = if paid {
 			let addr = lease.sender.expect("a paid lease always has a sender");
-			let bind = if addr.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
-			let s = UdpSocket::bind(bind)
-				.map_err(|e| format!("{}: {e}", lease.region))?;
-			s.connect(addr)
-				.map_err(|e| format!("{} sender {}: {e}", lease.region, addr))?;
-			set_rcvtimeo(&s, RECV_TIMEOUT)?;
-			(Some(s), addr.to_string(), addr.is_ipv6())
+			let s = bind_ctrl(&lease.region, addr.is_ipv6())?;
+			Some((s, addr))
 		} else {
-			let s = lease.sender.map(|a| a.to_string()).unwrap_or_default();
-			(None, s, false)
+			None
 		};
-		let lane = Arc::new(Lane { region: lease.region.clone(),
-			mode: lease.mode.clone(), lease: lease.id, machine: id as u64,
-			key: key.clone(), feeds, ctrl, sender, sender_v6,
+		let lane = Arc::new(Lane {
+			region: lease.region.clone(),
+			mode: lease.mode.clone(),
+			lease: lease.id,
+			machine: id as u64,
+			key: key.clone(),
+			feeds,
+			sender: Mutex::new(lease.sender),
 			want_port: AtomicU16::new(lease.port),
 			bound_port: AtomicU16::new(0),
 			bind_error: Mutex::new(String::new()),
-			rcvbuf: AtomicU64::new(0), rcvbuf_warned: AtomicBool::new(false),
-			out, keys: Keys::new(), counters: Counters::default(),
+			rcvbuf: AtomicU64::new(0),
+			rcvbuf_warned: AtomicBool::new(false),
+			out,
+			keys: Keys::new(),
+			counters: Counters::default(),
 			egress: egress.clone(),
-			keepalive_sent: Arc::new(AtomicBool::new(false)) });
+			keepalive_sent: Arc::new(AtomicBool::new(false)),
+		});
 		let chain = Arc::new(Mutex::new(crate::report::Chain::load(&cfg.dir, &lease.region)));
 		let (region, mode) = (lease.region.clone(), lease.mode.clone());
 		if paid {
@@ -1125,20 +1279,32 @@ pub fn run(cfg: &Config) -> Result<(), String> {
 			let (keys, stop, report_chain) = (lane.keys.clone(), cfg.stop.clone(), chain.clone());
 			threads.push(thread::spawn(move || keys_loop(job, keys, report_chain, &stop)));
 		}
-		if let Some(egress) = egress.clone() {
-            // 4b: one report thread per lease. It closes nothing itself: it
-            // takes the windows
-            // the egress worker closed and turns each into the next entry of
-            // this chain.
-			let spec = crate::report::Spec { site: cfg.site.clone(), seed: state.seed.clone(),
-				id, region, mode, dir: cfg.dir.clone(), upload_every: cfg.report_upload,
-				keepalive_sent: lane.keepalive_sent.clone() };
-			threads.push(crate::report::spawn(spec, egress, chain, rows.clone(),
-				cfg.stop.clone()));
+		if let Some(src) = report_source.clone() {
+			// 4b: one report thread per region lease. It closes nothing itself:
+			// it takes the windows the egress worker closed and turns each into
+			// the next entry of this chain.
+			let spec = crate::report::Spec {
+				site: cfg.site.clone(),
+				seed: state.seed.clone(),
+				id,
+				region,
+				mode,
+				dir: cfg.dir.clone(),
+				keepalive_sent: lane.keepalive_sent.clone(),
+			};
+			threads.push(crate::report::spawn(
+				spec,
+				src,
+				chain,
+				rows.clone(),
+				cfg.stop.clone(),
+			));
 		}
-		if paid {
+		if let Some((ctrl_sock, init_sender)) = ctrl_init {
 			let (driven, driven_cfg) = (lane.clone(), cfg.clone());
-			threads.push(thread::spawn(move || drive(driven, driven_cfg)));
+			threads.push(thread::spawn(move || {
+				drive(driven, ctrl_sock, init_sender, driven_cfg)
+			}));
 		}
 		lanes.push(lane);
 	}
@@ -1177,8 +1343,12 @@ pub fn run(cfg: &Config) -> Result<(), String> {
 		}));
 	}
 	if lanes.iter().any(|l| l.mode == "paid") {
-		let (site, seed, every) =
-			(cfg.site.clone(), state.seed.clone(), cfg.me_every);
+		let (site, seed, every, allow_lb) = (
+			cfg.site.clone(),
+			state.seed.clone(),
+			cfg.me_every,
+			cfg.allow_loopback_sender,
+		);
 		let (me_lanes, me_stop) = (lanes.clone(), cfg.stop.clone());
 		threads.push(thread::spawn(move || {
 			let Ok(target) = http::parse_site(&site) else { return };
@@ -1203,6 +1373,21 @@ pub fn run(cfg: &Config) -> Result<(), String> {
 										&& id_of(r, "id") == lane.lease
 								})
 							});
+							let next_addr = found
+								.and_then(|r| r.get("sender"))
+								.and_then(Value::as_str)
+								.and_then(|s| s.parse::<SocketAddr>().ok());
+							if let Some(addr) = next_addr {
+								let ok =
+									sender_ok(&lane.region, addr, allow_lb);
+								if ok.is_ok() {
+									let mut cur = lane.sender.lock().unwrap();
+									if cur.is_none_or(|c| !same_peer(c, addr))
+									{
+										*cur = Some(addr);
+									}
+								}
+							}
 							let want = found.map_or(0, port_of);
 							lane.want_port.store(want, Ordering::Release);
 						}
@@ -1291,5 +1476,50 @@ mod tests {
 		);
 		assert!(out.allowed.load(Ordering::Relaxed));
 		assert!(update_output_allowed("ams", &out, Ok(())).is_none());
+	}
+
+	#[test]
+	fn sync_ctrl_rebinds_only_on_source_or_sender_change() {
+		let s1: SocketAddr = "127.0.0.1:20630".parse().unwrap();
+		let s2: SocketAddr = "127.0.0.1:20631".parse().unwrap();
+		let ip1: IpAddr = "127.0.0.1".parse().unwrap();
+		let ip2: IpAddr = "127.0.0.2".parse().unwrap();
+		let mut ctrl = bind_ctrl("ams", false).unwrap();
+		let port0 = ctrl.local_addr().unwrap().port();
+		let mut cur_sender = s1;
+		let mut cur_src = Some(ip1);
+
+		assert!(!sync_ctrl(
+			"ams",
+			&mut ctrl,
+			&mut cur_sender,
+			&mut cur_src,
+			s1,
+			Some(ip1),
+		));
+		assert_eq!(ctrl.local_addr().unwrap().port(), port0);
+
+		assert!(sync_ctrl(
+			"ams",
+			&mut ctrl,
+			&mut cur_sender,
+			&mut cur_src,
+			s1,
+			Some(ip2),
+		));
+		assert_eq!(cur_src, Some(ip2));
+		let port1 = ctrl.local_addr().unwrap().port();
+		assert_ne!(port1, port0);
+
+		assert!(sync_ctrl(
+			"ams",
+			&mut ctrl,
+			&mut cur_sender,
+			&mut cur_src,
+			s2,
+			Some(ip2),
+		));
+		assert_eq!(cur_sender, s2);
+		assert_ne!(ctrl.local_addr().unwrap().port(), port1);
 	}
 }

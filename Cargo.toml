@@ -1,6 +1,6 @@
 [package]
 name = "syndicate-liaison"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 
 # Customer-side Liaison (korona-syndicate stage 2a, 2b and 4): the CLI, its

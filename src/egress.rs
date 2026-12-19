@@ -60,10 +60,9 @@ pub const WINDOW_SECS: u64 = 300;
 pub const WINDOW_JITTER: u64 = 120;
 // status.json keeps the last 12 closed windows (MASTER-LIAISON.md 4.5).
 const STATUS_WINDOWS: usize = 12;
-// A closed window waits here for the report thread. If the report thread lags
-// by more than
-// this, the oldest windows are dropped and counted (a report is never late by
-// hours).
+// The closed windows kept for the report threads, one thread per region. A thread
+// that lags by more than this misses the oldest ones, and they are counted (a
+// report is never late by hours).
 const PENDING_MAX: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,13 +168,24 @@ struct Shared {
 	devs: Vec<Value>,
 	sigs: u64,
 	sigs_dropped: u64,
-    // 4b: the closed windows. pending is drained by the report thread; windows
-    // holds the
-	// last 12 for status.json.
+	// 4b: the closed windows. closed counts them all and recent holds the newest
+	// PENDING_MAX, so every region's report thread reads each one from its own place;
+	// windows holds the last 12 for status.json.
 	window_secs: u32,
-	pending: Vec<Window>,
+	closed: u64,
+	recent: Vec<Window>,
 	windows: Vec<Value>,
 	windows_dropped: u64,
+}
+
+impl Shared {
+	fn push(&mut self, win: Window) {
+		self.closed += 1;
+		self.recent.push(win);
+		if self.recent.len() > PENDING_MAX {
+			self.recent.remove(0);
+		}
+	}
 }
 
 pub struct Egress {
@@ -192,11 +202,15 @@ impl Egress {
 		}
 	}
 
-    // / Take every window closed since the last call, oldest first (the report
-    // thread's feed).
-	pub fn take_windows(&self) -> Vec<Window> {
+	/// Every window closed since this reader's last call, oldest first. seen is the
+	/// reader's own place (0 at the start), so one region never takes another's window.
+	pub fn windows_since(&self, seen: &mut u64) -> Vec<Window> {
 		let mut shared = self.shared.lock().unwrap();
-		std::mem::take(&mut shared.pending)
+		let fresh = shared.closed - *seen;
+		let kept = fresh.min(shared.recent.len() as u64);
+		shared.windows_dropped += fresh - kept;
+		*seen = shared.closed;
+		shared.recent[shared.recent.len() - kept as usize..].to_vec()
 	}
 
 	pub fn window_secs(&self) -> u32 {
@@ -235,13 +249,13 @@ impl Egress {
 // implements it; a test can feed windows by hand without attaching a BPF
 // program.
 pub trait Source: Send + Sync {
-	fn windows(&self) -> Vec<Window>;
+	fn windows(&self, seen: &mut u64) -> Vec<Window>;
 	fn state(&self) -> String;
 }
 
 impl Source for Egress {
-	fn windows(&self) -> Vec<Window> {
-		self.take_windows()
+	fn windows(&self, seen: &mut u64) -> Vec<Window> {
+		self.windows_since(seen)
 	}
 
 	fn state(&self) -> String {
@@ -714,11 +728,7 @@ fn close_window(ring: &PerCpuArray<MapData, Count>, dst: &mut HashMap<MapData, u
 		shredsize_p20_pps: p.shredsize_p20_pps, shred_match: p.shred_match,
 		top_dst_p20_bps: top, canary: p.canary, dsts, dst_overflow: overflow };
 	let mut shared = shared.lock().unwrap();
-	shared.pending.push(win);
-	if shared.pending.len() > PENDING_MAX {
-		shared.pending.remove(0);
-		shared.windows_dropped += 1;
-	}
+	shared.push(win);
 	shared.windows.push(win.row());
 	if shared.windows.len() > STATUS_WINDOWS {
 		shared.windows.remove(0);
@@ -738,4 +748,51 @@ fn random_u32() -> u32 {
 
 fn set_salt(salt: &mut aya::maps::Array<MapData, u32>, value: u32) {
 	salt.set(0u32, value, 0).ok();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn win(close: i64) -> Window {
+		Window { start: close - 300, close, t: close, seconds: 300, host_p20_bps: 0,
+			host_p50_bps: 0, shredsize_p20_pps: 0, shred_match: 0, top_dst_p20_bps: 0,
+			canary: 1, dsts: 0, dst_overflow: false }
+	}
+
+	fn egress() -> Egress {
+		let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+		Egress { tx, shared: Arc::new(Mutex::new(Shared::default())) }
+	}
+
+	// 2026-12-19 on our test host: with three paid regions each closed window reached only one
+	// of them, and New York went overdue while Frankfurt was green.
+	#[test]
+	fn every_region_gets_every_window() {
+		let egress = egress();
+		let (mut fra, mut ny) = (0, 0);
+		for n in 1..=3 {
+			egress.shared.lock().unwrap().push(win(n * 300));
+			for seen in [&mut fra, &mut ny] {
+				let got: Vec<i64> = egress.windows_since(seen).iter().map(|w| w.close).collect();
+				assert_eq!(got, [n * 300]);
+				assert!(egress.windows_since(seen).is_empty());
+			}
+		}
+		assert_eq!(egress.shared.lock().unwrap().windows_dropped, 0);
+	}
+
+	#[test]
+	fn a_slow_region_misses_only_the_oldest_and_they_are_counted() {
+		let egress = egress();
+		let (mut fast, mut slow) = (0, 0);
+		let n = PENDING_MAX as i64 + 2;
+		for close in 1..=n {
+			egress.shared.lock().unwrap().push(win(close));
+			assert_eq!(egress.windows_since(&mut fast).len(), 1);
+		}
+		let got = egress.windows_since(&mut slow);
+		assert_eq!((got.len(), got[0].close, got[PENDING_MAX - 1].close), (PENDING_MAX, 3, n));
+		assert_eq!(egress.shared.lock().unwrap().windows_dropped, 2);
+	}
 }

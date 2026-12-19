@@ -55,9 +55,12 @@ the service file is [deploy/syndicate-liaison.service](deploy/syndicate-liaison.
   server hands out, and writes the shreds only to addresses on this machine, its containers
   and its virtual machines.
 - Counts outbound traffic on this machine's network interfaces, in 5-minute windows,
-  with a small eBPF program (bpf/egress.c).
-- Sends a signed, hash-chained report for each window: traffic percentiles, a count of
-  re-sent shreds and a few environment flags.
+  with a small eBPF program (bpf/egress.c) attached to each real interface and tunnel.
+- Sends a signed, hash-chained report for each window: outbound rates for the whole server,
+  a count of re-sent shreds, and flags for a virtual machine, a container, a network card
+  passed through to a guest, and huge pages.
+- Sends the host name, the kernel version, whether a TPM exists and its own version when you
+  log in.
 - Proves it is an official build (below).
 
 ## What it does not do
@@ -77,7 +80,7 @@ toolchain named in rust-toolchain.toml, the x86_64-unknown-linux-musl target and
 ```
 
 It builds the same commit twice in one folder and checks that both files are identical. In
-0.6.1 the folder's path still reaches the compiler, so a build in your folder is the same
+0.6.2 the folder's path still reaches the compiler, so a build in your folder is the same
 program with different symbol names, and its sha256 differs from ours. A build that is not
 ours gets no keys, so run the binary we publish.
 

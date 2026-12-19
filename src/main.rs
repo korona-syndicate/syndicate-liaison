@@ -265,6 +265,19 @@ fn login(args: &Args) -> i32 {
 		Ok(site) => site,
 		Err(e) => return err(e),
 	};
+	let token = match &args.token_file {
+		Some(path) => {
+			let raw = match fs::read_to_string(path) {
+				Ok(raw) => raw.trim().to_string(),
+				Err(e) => return err(format!("{}: {e}", path.display())),
+			};
+			if raw.is_empty() {
+				return err("The token file is empty.");
+			}
+			Some(raw)
+		}
+		None => None,
+	};
 	let stored = match state::load(&args.dir) {
 		Ok(stored) => stored,
 		Err(e) => return err(e),
@@ -273,10 +286,31 @@ fn login(args: &Args) -> i32 {
 		if state.site != args.site {
 			return err(other_site(&state.site));
 		}
+		if let Some(id) = state.machine_id {
+			if !args.force {
+				return err(format!(
+					"Already logged in as machine {id}. \
+					 Use --force to log in again."
+				));
+			}
+		}
 	}
-	let (state, key) = match &stored {
+	let (state, key, clear_chains) = match &stored {
+		Some(_) if args.force => {
+			let key = match Machine::generate() {
+				Ok(key) => key,
+				Err(e) => return err(e),
+			};
+			let fresh = MachineState {
+				site: args.site.clone(),
+				seed: key.seed_b64(),
+				pubkey: key.pubkey_b64(),
+				machine_id: None,
+			};
+			(fresh, key, true)
+		}
 		Some(state) => match machine(state) {
-			Ok(key) => (state.clone(), key),
+			Ok(key) => (state.clone(), key, false),
 			Err(e) => return err(e),
 		},
 		None => {
@@ -284,30 +318,23 @@ fn login(args: &Args) -> i32 {
 				Ok(key) => key,
 				Err(e) => return err(e),
 			};
-			let fresh = MachineState { site: args.site.clone(), seed: key.seed_b64(),
-				pubkey: key.pubkey_b64(), machine_id: None };
+			let fresh = MachineState {
+				site: args.site.clone(),
+				seed: key.seed_b64(),
+				pubkey: key.pubkey_b64(),
+				machine_id: None,
+			};
 			if let Err(e) = state::save(&args.dir, &fresh) {
 				return err(e);
 			}
-			(fresh, key)
+			(fresh, key, args.force)
 		}
 	};
-	if let Some(id) = state.machine_id {
-		if !args.force {
-			return err(format!("Already logged in as machine {id}. Use --force to log in again."));
-		}
-	}
 	let client = Client::new(site, key, state.machine_id);
-	if let Some(path) = &args.token_file {
-		let token = match fs::read_to_string(path) {
-			Ok(token) => token.trim().to_string(),
-			Err(e) => return err(format!("{}: {e}", path.display())),
-		};
-		if token.is_empty() {
-			return err("The token file is empty.");
-		}
-		return match client.token_login(&token, &client::machine_info(&args.label)) {
-			Ok(answer) => finish_login(args, &state, &answer),
+	if let Some(token) = &token {
+		let info = client::machine_info(&args.label);
+		return match client.token_login(token, &info) {
+			Ok(answer) => finish_login(args, &state, &answer, clear_chains),
 			Err(e) => refused(e),
 		};
 	}
@@ -315,12 +342,20 @@ fn login(args: &Args) -> i32 {
 		Ok(start) => start,
 		Err(e) => return refused(e),
 	};
-	let text = |key: &str| start.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-	let (code, user, url) = (text("device_code"), text("user_code"), text("verify_url"));
+	let text = |key: &str| {
+		start
+			.get(key)
+			.and_then(Value::as_str)
+			.unwrap_or_default()
+			.to_string()
+	};
+	let (code, user, url) =
+		(text("device_code"), text("user_code"), text("verify_url"));
 	if code.is_empty() || user.is_empty() || url.is_empty() {
 		return err("The site did not return a device code.");
 	}
-	let interval = start.get("interval").and_then(Value::as_i64).unwrap_or(5).max(1) as u64;
+	let raw_int = start.get("interval").and_then(Value::as_i64).unwrap_or(5);
+	let interval = raw_int.max(1) as u64;
 	let expires = start.get("expires_in").and_then(Value::as_i64).unwrap_or(900);
 	println!("To log in, open {url} on any device and enter the code: {user}");
 	let deadline = client::now() + expires;
@@ -335,8 +370,12 @@ fn login(args: &Args) -> i32 {
 		};
 		match poll.get("status").and_then(Value::as_str) {
 			Some("pending") => {}
-			Some("approved") => return finish_login(args, &state, &poll),
-			Some("denied") => return err_status("The login was denied on the site.", 1),
+			Some("approved") => {
+				return finish_login(args, &state, &poll, clear_chains);
+			}
+			Some("denied") => {
+				return err_status("The login was denied on the site.", 1);
+			}
 			_ => return err_status("The code expired. Run login again.", 1),
 		}
 	}
@@ -347,18 +386,42 @@ fn err_status(text: &str, code: i32) -> i32 {
 	code
 }
 
-fn finish_login(args: &Args, state: &MachineState, answer: &Value) -> i32 {
+fn finish_login(
+	args: &Args,
+	state: &MachineState,
+	answer: &Value,
+	clear_chains: bool,
+) -> i32 {
 	let Some(id) = answer.get("machine_id").and_then(Value::as_i64) else {
 		return err("The site did not return a machine id.");
 	};
 	let done = MachineState { machine_id: Some(id), ..state.clone() };
-	match state::save(&args.dir, &done) {
-		Ok(()) => {
-			println!("Logged in. Machine {id}.");
-			0
-		}
-		Err(e) => err(e),
+	if let Err(e) = state::save(&args.dir, &done) {
+		return err(e);
 	}
+	if clear_chains {
+		let entries = match fs::read_dir(&args.dir) {
+			Ok(entries) => entries,
+			Err(e) => return err(format!("{}: {e}", args.dir.display())),
+		};
+		for entry in entries.flatten() {
+			let name = entry.file_name();
+			let Some(s) = name.to_str() else { continue };
+			if s.starts_with("report-")
+				&& (s.ends_with(".json") || s.ends_with(".json.tmp"))
+			{
+				let p = entry.path();
+				if let Err(e) = fs::remove_file(&p) {
+					return err(format!("{}: {e}", p.display()));
+				}
+			}
+		}
+	}
+	println!("Logged in. Machine {id}.");
+	if clear_chains {
+		println!("If Liaison is running, restart it: sudo systemctl restart syndicate-liaison");
+	}
+	0
 }
 
 fn lease(args: &Args, mode: &str) -> i32 {

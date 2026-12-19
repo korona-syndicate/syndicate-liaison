@@ -1,8 +1,7 @@
 // The signed, hash-chained report log (korona-syndicate stage 4b): one entry per closed
 // window, each entry the sha256 of its canonical JSON, each entry linked to the previous by
-// its hash. Paid leases upload every entry at once; a primed lease uploads a batch hourly and
-// a red entry at once (MASTER-LIAISON.md 4.5, R5, R6, R11). The site's side of the same chain
-// is site/korona-liaison/lib.php (korona_liaison_canonical, korona_liaison_chain_ok).
+// its hash. Both paid and primed leases upload each entry when its window closes. The
+// site's side is site/korona-liaison/lib.php (korona_liaison_canonical).
 //
 // A broken chain is surfaced in status.json and the upload stops: the daemon never resets the
 // chain on its own, because a reset is what a tamper would look like from here.
@@ -22,9 +21,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-// R6: a primed lease's batch age. The site calls a primed report overdue at 3900 s
-// (lib.php KORONA_LIAISON_OVERDUE), so the batch goes out at an hour.
-pub const UPLOAD_EVERY: Duration = Duration::from_secs(3600);
 const RETRY_FIRST: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
 const TICK: Duration = Duration::from_millis(500);
@@ -214,7 +210,6 @@ pub struct Spec {
 	pub region: String,
 	pub mode: String,
 	pub dir: PathBuf,
-	pub upload_every: Duration,
 	// Set once the lane has sent its first KEEPALIVE: without one, a zero canary count means
 	// nothing.
 	pub keepalive_sent: Arc<AtomicBool>,
@@ -245,9 +240,10 @@ fn report_loop(spec: Spec, egress: Arc<dyn Source>, chain: Arc<Mutex<Chain>>, ro
 	};
 	let client = Client::new(target, key, Some(spec.id));
 	let mut run = Run::default();
+	let mut seen = 0;
 	let mut backoff = RETRY_FIRST;
 	while !stop.load(Ordering::Relaxed) {
-		for win in egress.windows() {
+		for win in egress.windows(&mut seen) {
 			run.push(win.host_p20_bps);
 			let red = run.red(win.shred_match, win.host_p20_bps);
 			let flags = flags_of(egress.as_ref(), &win, &spec.keepalive_sent);
@@ -261,9 +257,7 @@ fn report_loop(spec: Spec, egress: Arc<dyn Source>, chain: Arc<Mutex<Chain>>, ro
 		}
 		let due = {
 			let chain = chain.lock().unwrap();
-			!chain.unsent.is_empty() && !chain.chain_break && (spec.mode == "paid"
-				|| chain.red_last
-				|| now() - chain.unsent[0].t >= spec.upload_every.as_secs() as i64)
+			!chain.unsent.is_empty() && !chain.chain_break
 		};
 		if due {
 			match upload(&client, &spec, &chain, &rows) {

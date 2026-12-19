@@ -143,12 +143,14 @@ fn dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
 		if size == 0 {
 			return Ok(out);
 		}
-		let next = nl + 2 + size;
-		if next + 2 > body.len() {
-			return Err("Truncated chunk.".into());
-		}
-		out.extend_from_slice(&body[nl + 2..next]);
-		at = next + 2;
+		let data = nl + 2;
+		let end = data
+			.checked_add(size)
+			.and_then(|n| n.checked_add(2))
+			.filter(|&n| n <= body.len())
+			.ok_or_else(|| "Truncated chunk.".to_string())?;
+		out.extend_from_slice(&body[data..end - 2]);
+		at = end;
 	}
 }
 
@@ -179,5 +181,10 @@ mod tests {
 			4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n").unwrap();
 		assert_eq!((r.status, r.body.as_str()), (403, "abcdef"));
 		assert!(parse_response(b"nonsense").is_err());
+		assert!(parse_response(
+			b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+			  ffffffffffffffff\r\nabcd\r\n0\r\n\r\n"
+		)
+		.is_err());
 	}
 }

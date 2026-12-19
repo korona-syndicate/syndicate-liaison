@@ -125,7 +125,15 @@ fn route(method: &str, path: &str, headers: &[(String, String)], body: &str,
 				(200, json!({"status": "pending", "interval": 1}).to_string())
 			}
 		}
-		"/korona/v1/liaison/token/login" => (200, json!({"ok": true, "machine_id": 43}).to_string()),
+		"/korona/v1/liaison/token/login" => {
+			if json_str(body, "token") == "bad-token" {
+				return deny(401, "Unknown token.");
+			}
+			*last_pub = known;
+			*polls += 1;
+			let id = 42 + *polls as i64;
+			(200, json!({"ok": true, "machine_id": id}).to_string())
+		}
 		"/korona/v1/liaison/lease/start" => {
 			let want: Value = serde_json::from_str(body).unwrap();
 			if !REGIONS.contains(&want["region"].as_str().unwrap_or("")) {
@@ -287,6 +295,97 @@ fn local_errors_exit_2_and_no_request_is_made() {
 	let got = run(&dir, &site, &["prime"]);
 	assert_eq!(code(&got), 2);
 	assert!(text(&got).contains("Which region?"), "{}", text(&got));
+}
+
+#[test]
+fn test_l2_login_force_rotates_key_clears_chains_and_preserves_state_on_failure() {
+	let (site, _keep) = fake(Flow::Approve);
+	let dir = tmp("login-force-l2");
+	let tok = dir.join("token.txt");
+	let bad_tok = dir.join("bad.txt");
+	fs::write(&tok, "t0ken-value\n").unwrap();
+	fs::write(&bad_tok, "bad-token\n").unwrap();
+
+	let first = run(&dir, &site, &["login", "--token-file", tok.to_str().unwrap()]);
+	assert!(first.status.success(), "{}", text(&first));
+	let key_path = dir.join("machine.json");
+	let orig_raw = fs::read_to_string(&key_path).unwrap();
+	let orig: Value = serde_json::from_str(&orig_raw).unwrap();
+	assert_eq!(orig["machine_id"], 43);
+
+	let chain_ams = dir.join("report-ams.json");
+	let chain_fra = dir.join("report-fra.json");
+	fs::write(&chain_ams, "{\"v\":1,\"seq\":5}").unwrap();
+	fs::write(&chain_fra, "{\"v\":1,\"seq\":3}").unwrap();
+
+	// Refused token login must leave machine.json and report-*.json untouched.
+	let refused_out = run(
+		&dir,
+		&site,
+		&["login", "--token-file", bad_tok.to_str().unwrap(), "--force"],
+	);
+	assert_eq!(code(&refused_out), 1);
+	assert_eq!(fs::read_to_string(&key_path).unwrap(), orig_raw);
+	assert_eq!(fs::read_to_string(&chain_ams).unwrap(), "{\"v\":1,\"seq\":5}");
+	assert_eq!(fs::read_to_string(&chain_fra).unwrap(), "{\"v\":1,\"seq\":3}");
+
+	// Expired device-code login on another site? Same site with NeverApproves:
+	// test local failure (missing token file) also leaves everything untouched.
+	let missing = dir.join("missing.txt");
+	let local_fail = run(
+		&dir,
+		&site,
+		&["login", "--token-file", missing.to_str().unwrap(), "--force"],
+	);
+	assert_eq!(code(&local_fail), 2);
+	assert_eq!(fs::read_to_string(&key_path).unwrap(), orig_raw);
+	assert!(chain_ams.exists() && chain_fra.exists());
+
+	// Successful login --force rotates keypair, stores new machine_id, removes chains.
+	let forced = run(
+		&dir,
+		&site,
+		&["login", "--token-file", tok.to_str().unwrap(), "--force"],
+	);
+	assert!(forced.status.success(), "{}", text(&forced));
+	let next: Value =
+		serde_json::from_str(&fs::read_to_string(&key_path).unwrap()).unwrap();
+	assert_eq!(next["machine_id"], 44);
+	assert_ne!(next["pubkey"], orig["pubkey"]);
+	assert_ne!(next["seed"], orig["seed"]);
+	assert!(!chain_ams.exists(), "report-ams.json was not removed");
+	assert!(!chain_fra.exists(), "report-fra.json was not removed");
+	assert!(run(&dir, &site, &["status"]).status.success());
+}
+
+#[test]
+fn test_l4_chunk_size_overflow_cannot_wrap_or_panic() {
+	let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+	let port = listener.local_addr().unwrap().port();
+	let srv = thread::spawn(move || {
+		let payloads = [
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+			 ffffffffffffffff\r\nabcd\r\n0\r\n\r\n",
+			"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+			 ffffffffffffffec\r\nabcd\r\n0\r\n\r\n",
+		];
+		for raw in payloads {
+			if let Ok((mut s, _)) = listener.accept() {
+				let mut buf = [0u8; 512];
+				let _ = s.read(&mut buf);
+				let _ = s.write_all(raw.as_bytes());
+				let _ = s.flush();
+			}
+		}
+	});
+	let target =
+		korona_liaison::http::parse_site(&format!("http://127.0.0.1:{port}"))
+			.unwrap();
+	let r1 = korona_liaison::http::call(&target, "GET", "/", "", &[]);
+	let r2 = korona_liaison::http::call(&target, "GET", "/", "", &[]);
+	let _ = srv.join();
+	assert!(r1.is_err(), "usize::MAX chunk size must error");
+	assert!(r2.is_err(), "near-usize::MAX chunk size must error");
 }
 
 trait Mode {
