@@ -80,7 +80,7 @@ toolchain named in rust-toolchain.toml, the x86_64-unknown-linux-musl target and
 ```
 
 It builds the same commit twice in one folder and checks that both files are identical. In
-0.6.2 the folder's path still reaches the compiler, so a build in your folder is the same
+0.6.3 the folder's path still reaches the compiler, so a build in your folder is the same
 program with different symbol names, and its sha256 differs from ours. A build that is not
 ours gets no keys, so run the binary we publish.
 

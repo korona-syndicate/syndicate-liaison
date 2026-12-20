@@ -3,8 +3,8 @@
 # It starts nothing and sends nothing. Run as root. "--remove" takes it off again.
 set -euo pipefail
 
-VERSION=0.6.2
-SHA256=b51c49488fa045e96a60f25c6c88a9b61893166e8c3b936f2f115257636d81af
+VERSION=0.6.3
+SHA256=4675157f7fc8098dde1ce71bbc610008b6caeb7da82e0825e54151881f0a34f1
 REPO=https://raw.githubusercontent.com/korona-syndicate/syndicate-liaison
 BIN=/usr/local/bin/syndicate-liaison
 UNIT=/etc/systemd/system/syndicate-liaison.service

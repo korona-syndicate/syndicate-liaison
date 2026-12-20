@@ -1,4 +1,4 @@
-# syndicate-liaison 0.6.2: runs on the customer's own box. It holds the machine
+# syndicate-liaison 0.6.3: runs on the customer's own box. It holds the machine
 # key, keeps the control path to the region sender open (HELLO, COOKIE, signed
 # KEEPALIVE, ACK), binds the seat's saved destination port from /me to receive
 # sealed DATA, fetches the site's DATA keys over HTTPS, decrypts the shreds and

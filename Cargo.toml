@@ -1,6 +1,6 @@
 [package]
 name = "syndicate-liaison"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2021"
 
 # Customer-side Liaison (korona-syndicate stage 2a, 2b and 4): the CLI, its
@@ -14,8 +14,8 @@ edition = "2021"
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
-sha2 = "0.10"
+ed25519-dalek = { version = "3", default-features = false, features = ["signature"] }
+sha2 = "0.11"
 serde_json = "1"
 base64 = "0.22"
 # The DATA key (HKDF-SHA256) and the AEAD (AES-256-GCM), the same ring rustls uses.
